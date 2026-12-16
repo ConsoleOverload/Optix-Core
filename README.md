@@ -1,6 +1,7 @@
-# Paper Desk
+# Optix-Core
+Multi-asset virtual options trading terminal and analytics engine. Features real-time &amp; Black-Scholes synthetic option chains, live Greeks, automated expiry settlement/rollover, and simulated execution across Indian equities (Nifty 50), crypto (SOL), and commodities (XAUUSD).
 
-Paper-trade options and perpetual futures with live market data and virtual money.
+The app's screens still use the working name **Paper Desk**. It paper-trades options and perpetual futures with live market data and virtual money:
 
 - **Indian markets:** NIFTY, BANKNIFTY, FINNIFTY, SENSEX and all 50 Nifty 50 stocks
 - **Global assets:** SOL, XAUUSD (gold), BTC and ETH
