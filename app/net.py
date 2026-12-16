@@ -1,7 +1,7 @@
 """Shared HTTP session, TTL cache with stale fallback, and per-provider circuit breakers."""
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import requests
 
@@ -81,10 +81,21 @@ def breaker(name: str, **kw) -> Breaker:
     return BREAKERS[name]
 
 
+class Hit(NamedTuple):
+    value: Any
+    stale: bool      # True when the upstream call failed and an older cached value was served
+    at: float        # epoch seconds when `value` was fetched from upstream
+
+    @property
+    def at_ms(self) -> int:
+        return int(self.at * 1000)
+
+
 class TTLCache:
-    """get(key, ttl, fn): fresh value if younger than ttl; otherwise recompute.
+    """fetch(key, ttl, fn): fresh value if younger than ttl; otherwise recompute.
     If recompute fails and a value younger than `stale_ttl` exists, it is returned with stale=True.
-    Concurrent callers for the same key wait for one fetch (no stampede on upstream APIs)."""
+    Concurrent callers for the same key wait for one fetch (no stampede on upstream APIs).
+    The returned Hit carries the fetch time so callers can report data freshness honestly."""
 
     def __init__(self):
         self._data: Dict[Any, Tuple[float, Any]] = {}
@@ -101,22 +112,27 @@ class TTLCache:
     def peek(self, key) -> Optional[Tuple[float, Any]]:
         return self._data.get(key)
 
-    def get(self, key, ttl: float, fn: Callable[[], Any], stale_ttl: float = 900) -> Tuple[Any, bool]:
+    def fetch(self, key, ttl: float, fn: Callable[[], Any], stale_ttl: float = 900) -> Hit:
         hit = self._data.get(key)
         if hit and time.time() - hit[0] < ttl:
-            return hit[1], False
+            return Hit(hit[1], False, hit[0])
         with self._lock_for(key):
             hit = self._data.get(key)
             if hit and time.time() - hit[0] < ttl:
-                return hit[1], False
+                return Hit(hit[1], False, hit[0])
             try:
                 val = fn()
             except Exception:
                 if hit and time.time() - hit[0] < stale_ttl:
-                    return hit[1], True
+                    return Hit(hit[1], True, hit[0])
                 raise
-            self._data[key] = (time.time(), val)
-            return val, False
+            now = time.time()
+            self._data[key] = (now, val)
+            return Hit(val, False, now)
+
+    def get(self, key, ttl: float, fn: Callable[[], Any], stale_ttl: float = 900) -> Tuple[Any, bool]:
+        hit = self.fetch(key, ttl, fn, stale_ttl)
+        return hit.value, hit.stale
 
 
 CACHE = TTLCache()

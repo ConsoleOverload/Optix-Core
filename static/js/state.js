@@ -1,0 +1,40 @@
+// Shared application state, saved preferences and a tiny event bus.
+
+export const S = {
+  user: null,
+  config: null,
+  instruments: [],
+  inst: {},              // sym -> instrument
+  und: 'NIFTY',          // selected instrument
+  pf: { IN: null, GL: null },   // portfolio state per desk (server is the source of truth)
+  chains: {},            // `${sym}|${expiry}` -> chain payload
+  expiries: {},          // sym -> latest live expiry list
+  spot: {}, perp: {}, prev: {}, spotTime: {},
+  active: {},            // sym -> selected expiry code
+  chainErr: {},          // sym -> { msg, at }
+  lastOk: {},            // sym -> server time of the last successful chain poll
+  rollNotice: null,      // { u, from, fromLabel, to, toLabel, tz }
+  basket: [],            // option legs being built
+  view: 'terminal',
+  viewDesk: null,        // desk shown in Portfolio / Analytics / Journal
+  health: null,
+};
+
+const KEYS = {
+  theme: 'paperdesk.theme', und: 'paperdesk.und', greeks: 'paperdesk.greeks', chart: 'paperdesk.chart',
+  sound: 'paperdesk.sound', nside: 'paperdesk.nside', recent: 'paperdesk.recent', lev: 'paperdesk.lev',
+  thisOnly: 'paperdesk.thisonly', legacy: 'paperdesk.legacyImported',
+};
+export function getPref(k, d = null) {
+  try { const v = localStorage.getItem(KEYS[k] || k); return v == null ? d : v; } catch { return d; }
+}
+export function setPref(k, v) {
+  try { localStorage.setItem(KEYS[k] || k, String(v)); } catch { /* storage unavailable */ }
+}
+
+export const deskOf = sym => (S.inst[sym] ? S.inst[sym].desk : 'IN');
+export const curDesk = () => deskOf(S.und);
+
+const subs = {};
+export const on = (evt, fn) => { (subs[evt] ||= []).push(fn); };
+export const emit = (evt, data) => { (subs[evt] || []).forEach(fn => { try { fn(data); } catch (e) { console.error(e); } }); };

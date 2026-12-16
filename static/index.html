@@ -3,191 +3,168 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Paper Desk – Options &amp; Futures Paper Trading</title>
-<script>document.documentElement.setAttribute('data-theme', localStorage.getItem('paperdesk.theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));</script>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<meta name="color-scheme" content="light dark">
+<title>Terminal · Paper Desk</title>
+<script>(function(){try{var t=localStorage.getItem('paperdesk.theme');if(t!=='light'&&t!=='dark')t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='7' fill='%231d6b57'/%3E%3Cpath d='M6 18h8l8-9' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/app.css">
+<script type="module" src="/static/js/main.js"></script>
 </head>
 <body>
-<header>
-  <div class="logo-box">
-    <h1>Paper Desk</h1>
-    <span id="srcBadge" class="badge model">Loading…</span>
-  </div>
+<a class="skip-link" href="#main">Skip to content</a>
 
-  <div class="picker" id="picker">
-    <button type="button" class="picker-btn" id="pickerBtn" aria-haspopup="listbox" aria-expanded="false">
-      <span id="pickerSym">NIFTY</span><small id="pickerName"></small>
-    </button>
-    <div class="picker-panel" id="pickerPanel" hidden>
-      <input id="pickerSearch" type="search" placeholder="Search NIFTY, RELIANCE, SOL, gold…" autocomplete="off" aria-label="Search instruments">
-      <div class="picker-list" id="pickerList" role="listbox"></div>
+<svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 9l3 2-3 2M12.5 13H16"/></symbol>
+  <symbol id="i-portfolio" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9h-9V3z"/><path d="M15 3.5a9 9 0 0 1 5.5 5.5H15V3.5z"/></symbol>
+  <symbol id="i-analytics" viewBox="0 0 24 24"><path d="M4 19h16"/><path d="M4 15l5-5 4 3 7-7"/><path d="M15 6h5v5"/></symbol>
+  <symbol id="i-journal" viewBox="0 0 24 24"><path d="M6 3h11a2 2 0 0 1 2 2v16H8a2 2 0 0 1-2-2V3z"/><path d="M6 17a2 2 0 0 1 2-2h11M10 7h5M10 10h5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5M5 12h11"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 21.5 20h-19L12 3.5z"/><path d="M12 10v4.5M12 17.5v.01"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M7 7h12l-3-3M17 17H5l3 3"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6L8 10H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6L8 10H4z"/><path d="M17 9.5l4.5 5M21.5 9.5l-4.5 5"/></symbol>
+  <symbol id="i-candles" viewBox="0 0 24 24"><path d="M7 3v3m0 12v3M17 3v5m0 10v3"/><rect x="5" y="6" width="4" height="12" rx="1"/><rect x="15" y="8" width="4" height="10" rx="1"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3 5 13h6l-1 8 8-10h-6l1-8z"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+  <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.6"/><path d="M4 4v4.6h4.6"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5V4z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.2M6.2 6.3A17 17 0 0 0 2 12s3.5 7 10 7a9.6 9.6 0 0 0 4.4-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></symbol>
+  <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M4 7a2 2 0 0 1 2-2h11v3"/><rect x="4" y="7" width="17" height="12" rx="2"/><path d="M16 13h2"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6l8-3z"/></symbol>
+  <symbol id="i-hourglass" viewBox="0 0 24 24"><path d="M6 3h12M6 21h12M7 3c0 5 10 5 10 9s-10 4-10 9M17 3c0 5-10 5-10 9s10 4 10 9"/></symbol>
+</svg>
+
+<header class="topbar">
+  <a class="brand" href="#/terminal" aria-label="Paper Desk – go to the terminal">
+    <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="var(--accent)"/><path d="M5.5 18h8.5l8.5-9.5" stroke="var(--accent-ink)" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="14" cy="18" r="2" fill="var(--brass-soft)"/></svg>
+    <span class="brand-name">Paper Desk</span>
+    <span class="sim-tag" title="Paper trading simulation: virtual money only, no real orders">Paper</span>
+  </a>
+
+  <nav class="mainnav" aria-label="Main">
+    <a href="#/terminal" data-route="terminal"><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg><span>Terminal</span></a>
+    <a href="#/portfolio" data-route="portfolio"><svg class="ic" aria-hidden="true"><use href="#i-portfolio"/></svg><span>Portfolio</span></a>
+    <a href="#/analytics" data-route="analytics"><svg class="ic" aria-hidden="true"><use href="#i-analytics"/></svg><span>Analytics</span></a>
+    <a href="#/journal" data-route="journal"><svg class="ic" aria-hidden="true"><use href="#i-journal"/></svg><span>Journal</span></a>
+  </nav>
+
+  <div class="picker" id="picker"></div>
+
+  <div class="topbar-right">
+    <div class="account" id="feedWrap">
+      <button type="button" class="feed-pill" id="feedBtn" aria-expanded="false" aria-controls="feedPop">
+        <span class="dot" id="feedDot"></span><span class="lbl" id="feedLabel">Loading</span><span class="age" id="feedAge"></span>
+      </button>
+      <div class="popover" id="feedPop" role="dialog" aria-label="Market data source and freshness" hidden></div>
     </div>
-  </div>
-
-  <div class="stat"><small>Spot</small><b id="spot">–</b></div>
-  <div class="stat"><small>Change</small><b id="chg">–</b></div>
-  <div class="stat"><small id="deskLabel">Wallet</small><b id="funds">–</b></div>
-  <div class="stat"><small>Realized P&amp;L</small><b id="real">–</b></div>
-  <div class="stat"><small>Total P&amp;L</small><b id="tpl">–</b></div>
-
-  <div class="hd-actions spacer">
-    <button class="btn sm" id="toggleChart" title="Show or hide chart">📈 Chart</button>
-    <button class="btn sm" id="toggleSound" title="Toggle sound alerts">🔊</button>
-    <button class="btn sm" id="toggleTheme" title="Toggle dark / light theme">🌓</button>
-    <div class="user">
-      <button class="btn sm" id="userBtn" aria-haspopup="menu"><span id="userName">…</span> ▾</button>
-      <div class="user-menu" id="userMenu" hidden role="menu">
-        <div class="who" id="userWho"></div>
-        <button type="button" id="btnUpgrade" hidden>💾 Save demo as an account</button>
-        <button type="button" id="btnEditCap">✎ Change starting capital</button>
-        <button type="button" id="reset">↺ Reset this desk</button>
-        <button type="button" id="btnLogout">⎋ Sign out</button>
-      </div>
+    <div class="wallet" id="wallet" aria-live="off"></div>
+    <span class="save-state" id="saveState" role="status"></span>
+    <button type="button" class="icon-btn" id="soundBtn" aria-pressed="true"><svg class="ic" aria-hidden="true"><use href="#i-sound"/></svg><span class="sr-only">Sound alerts</span></button>
+    <button type="button" class="icon-btn" id="themeBtn"><svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg><span class="sr-only" id="themeLabel">Switch to dark theme</span></button>
+    <div class="account">
+      <button type="button" class="acct-btn" id="acctBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="acctMenu">
+        <span class="avatar" id="acctAvatar" aria-hidden="true">·</span><span class="acct-name" id="acctName">Account</span>
+        <svg class="ic ic-sm" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+      </button>
+      <div class="menu" id="acctMenu" role="menu" aria-labelledby="acctBtn" hidden></div>
     </div>
   </div>
 </header>
-<div class="banner" id="legacyBanner" hidden>
-  <span>Trades saved in this browser by the previous version were found.</span>
-  <button class="btn sm" id="btnImportLegacy">Import into my account</button>
-  <button class="btn sm" id="btnDismissLegacy">Dismiss</button>
-</div>
 
-<main>
-  <section class="wide" id="chartSec" hidden>
-    <div class="hd">
-      <h2>📈 Chart · <span id="chartSymLabel"></span></h2>
-      <div class="hd-actions">
-        <input id="chartCustomSym" type="text" placeholder="TradingView symbol" style="padding:3px 8px;font-size:12px;border:1px solid var(--line);border-radius:4px;background:var(--card);width:170px">
-        <button type="button" class="btn sm" id="btnLoadCustomSym">Load</button>
-        <a id="tvExternalLink" href="#" target="_blank" rel="noopener" style="font-size:12px;color:var(--acc)">↗ TradingView</a>
-      </div>
+<main id="main" tabindex="-1">
+  <!-- ============================================================ Terminal -->
+  <section class="view" id="view-terminal" data-view="terminal" aria-labelledby="h-terminal">
+    <h1 class="sr-only" id="h-terminal">Trading terminal</h1>
+    <div id="legacyBanner" class="banner" hidden>
+      <svg class="ic" aria-hidden="true"><use href="#i-info"/></svg>
+      <span class="grow">Trades saved in this browser by an earlier version of Paper Desk were found. Import them into this account?</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btnImportLegacy">Import trades</button>
+      <button type="button" class="btn btn-quiet btn-sm" id="btnDismissLegacy">Dismiss</button>
     </div>
-    <div class="chart-box"><div id="tvChartInner" style="width:100%;height:100%"></div></div>
+
+    <section class="panel mkt" id="mkt" aria-label="Selected instrument"></section>
+
+    <section class="panel tv-panel" id="tvPanel" aria-labelledby="h-tv" hidden>
+      <div class="panel-head">
+        <h2 id="h-tv"><svg class="ic" aria-hidden="true"><use href="#i-candles"/></svg>Chart <span class="sub" id="tvSym"></span></h2>
+        <div class="panel-tools">
+          <span class="tv-note">Third-party chart by TradingView; prices may differ from the desk's feed.</span>
+          <a class="btn btn-quiet btn-sm" id="tvLink" href="#" target="_blank" rel="noopener">Open<svg class="ic ic-sm" aria-hidden="true"><use href="#i-external"/></svg></a>
+          <button type="button" class="icon-btn sm" id="tvClose"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg><span class="sr-only">Hide chart</span></button>
+        </div>
+      </div>
+      <div class="tv-box"><div id="tvInner"></div></div>
+    </section>
+
+    <div class="term-grid">
+      <section class="panel" id="chainPanel" aria-labelledby="h-chain">
+        <div class="panel-head">
+          <h2 id="h-chain">Option chain <span class="sub" id="chainSub"></span></h2>
+          <div class="panel-tools">
+            <label class="sr-only" for="strikeCount">Strikes shown</label>
+            <select class="select sm auto" id="strikeCount">
+              <option value="5">11 strikes</option>
+              <option value="10">21 strikes</option>
+              <option value="20">41 strikes</option>
+            </select>
+            <div class="seg" role="group" aria-label="Chain columns">
+              <button type="button" id="colQuotes" aria-pressed="true">Quotes</button>
+              <button type="button" id="colGreeks" aria-pressed="false">Greeks</button>
+            </div>
+            <button type="button" class="icon-btn sm" id="centerAtm" title="Scroll to the at-the-money strike"><svg class="ic" aria-hidden="true"><use href="#i-crosshair"/></svg><span class="sr-only">Scroll to the at-the-money strike</span></button>
+          </div>
+        </div>
+        <div class="expiry-bar" id="expiryBar"></div>
+        <div class="chain-notice" id="chainNotice" hidden></div>
+        <div class="chain-wrap" id="chainWrap" tabindex="0" role="region" aria-labelledby="h-chain"><table class="chain" id="chain"></table></div>
+        <div class="chain-foot" id="chainFoot"></div>
+      </section>
+
+      <aside class="panel ticket" id="ticket" aria-labelledby="h-ticket"></aside>
+    </div>
+
+    <section class="panel workspace" id="workspace" aria-label="Positions, orders and activity"></section>
+    <div class="ticket-bar" id="ticketBar" hidden></div>
   </section>
 
-  <section id="chainSec">
-    <div class="hd">
-      <h2>Option chain · <span id="chainTitle"></span></h2>
-      <div class="hd-actions">
-        <select id="strikeCount" aria-label="Strikes shown" style="padding:3px 6px;font-size:12px">
-          <option value="5">11 strikes</option>
-          <option value="10" selected>21 strikes</option>
-          <option value="20">41 strikes</option>
-        </select>
-        <button class="btn sm" id="toggleGreeks">Greeks</button>
-      </div>
-    </div>
-    <div class="expiry-bar">
-      <div class="expiry-scroll" id="expiryTabs" role="tablist" aria-label="Expiries"></div>
-      <div class="time-to-exp" id="timeToExpiry" title="Time to expiry">⏱ –</div>
-    </div>
-    <div class="scroll"><table id="chain"></table></div>
-    <div class="src-note" id="srcNote"></div>
-  </section>
-
-  <section id="stratSec">
-    <div class="hd">
-      <h2>Strategy builder</h2>
-      <div class="order-type-sel">
-        <button type="button" class="sel" id="otMkt">Market</button>
-        <button type="button" id="otLmt">Limit</button>
-      </div>
-    </div>
-    <div class="strat-tabs" style="display:flex;gap:4px;margin-bottom:8px;border-bottom:1px solid var(--line);padding-bottom:6px">
-      <button type="button" class="strat-tab-btn active" data-stab="all">All</button>
-      <button type="button" class="strat-tab-btn" data-stab="buy" style="color:var(--up)">Buying</button>
-      <button type="button" class="strat-tab-btn" data-stab="sell" style="color:var(--dn)">Selling</button>
-    </div>
-    <div id="buyingStratsGroup">
-      <div class="strat-cat-title" style="color:var(--up)">Option buying (debit, limited risk)</div>
-      <div class="chips">
-        <button type="button" class="chip chip-buy" data-p="buy_call">Buy Call</button>
-        <button type="button" class="chip chip-buy" data-p="buy_put">Buy Put</button>
-        <button type="button" class="chip chip-buy" data-p="bcs">Bull Call Spread</button>
-        <button type="button" class="chip chip-buy" data-p="bps">Bear Put Spread</button>
-        <button type="button" class="chip chip-buy" data-p="long_straddle">Long Straddle</button>
-        <button type="button" class="chip chip-buy" data-p="long_strangle">Long Strangle</button>
-      </div>
-    </div>
-    <div id="sellingStratsGroup">
-      <div class="strat-cat-title" style="color:var(--dn)">Option selling (credit, theta)</div>
-      <div class="chips">
-        <button type="button" class="chip chip-sell" data-p="short_straddle">Short Straddle</button>
-        <button type="button" class="chip chip-sell" data-p="short_strangle">Short Strangle</button>
-        <button type="button" class="chip chip-sell" data-p="condor">Iron Condor</button>
-        <button type="button" class="chip chip-sell" data-p="iron_butterfly">Iron Butterfly</button>
-        <button type="button" class="chip chip-sell" data-p="bull_put_spread">Bull Put Spread</button>
-        <button type="button" class="chip chip-sell" data-p="bear_call_spread">Bear Call Spread</button>
-      </div>
-    </div>
-    <div id="legs"></div>
-    <svg id="pay" viewBox="0 0 400 170" role="img" aria-label="Payoff chart"></svg>
-    <p id="plain" class="plain" hidden></p>
-    <div class="legend"><span>Solid: at expiry</span><span style="color:var(--acc)">Dashed: today</span></div>
-    <div class="stats" id="stats"></div>
-    <div id="lmtBox" class="frow" style="margin-top:10px" hidden>
-      <label>Net limit price per unit <input id="lmtPx" type="number" step="0.05" style="width:110px"></label>
-      <small style="color:var(--mute)">Fills when the basket's net price reaches this level</small>
-    </div>
-    <button class="btn go" id="place" disabled>Place paper order</button>
-  </section>
-
-  <section class="wide" id="futSec" hidden>
-    <div class="hd">
-      <h2>Perpetual futures ticket</h2>
-      <b id="fpx"></b>
-    </div>
-    <div class="frow">
-      <label>Contracts <input id="fq" type="number" min="1" value="1"></label>
-      <label>Leverage <select id="lev"><option>2</option><option selected>5</option><option>10</option><option>20</option></select></label>
-      <label>Type <select id="futOrdType"><option value="MKT">Market</option><option value="LMT">Limit</option></select></label>
-      <label id="futLmtBox" hidden>Limit <input id="futLmtPx" type="number" step="0.01"></label>
-      <button class="btn buy" id="fbuy">Buy / Long</button>
-      <button class="btn sell" id="fsell">Sell / Short</button>
-    </div>
-    <p class="plain" id="fnote"></p>
-  </section>
-
-  <section class="wide">
-    <div class="tabs">
-      <button class="tab sel" id="tabPos">Open positions (<span id="posCount">0</span>)</button>
-      <button class="tab" id="tabOrders">Pending orders (<span id="ordCount">0</span>)</button>
-    </div>
-    <div id="posView">
-      <div class="hd">
-        <h2>Positions with Stop-Loss &amp; Target · options settle automatically at expiry</h2>
-        <button class="btn sm" id="exitall">Exit all</button>
-      </div>
-      <div class="scroll"><table id="pos"></table></div>
-    </div>
-    <div id="ordersView" hidden>
-      <div class="hd">
-        <h2>Pending limit orders</h2>
-        <button class="btn sm" id="cancelAllOrders">Cancel all</button>
-      </div>
-      <div class="scroll"><table id="ordersTable"></table></div>
-    </div>
-  </section>
-
-  <section class="wide">
-    <div class="hd">
-      <h2>Performance &amp; trade journal</h2>
-      <span class="hd-actions">
-        <button class="btn sm" id="export">Export to Excel</button>
-        <button class="btn sm" id="clearj">Clear journal</button>
-      </span>
-    </div>
-    <div class="dash-metrics" id="dashMetrics"></div>
-    <div class="scroll"><table id="jr"></table></div>
-  </section>
+  <!-- ============================================================ Portfolio -->
+  <section class="view" id="view-portfolio" data-view="portfolio" aria-labelledby="h-portfolio" hidden></section>
+  <!-- ============================================================ Analytics -->
+  <section class="view" id="view-analytics" data-view="analytics" aria-labelledby="h-analytics" hidden></section>
+  <!-- ============================================================ Journal -->
+  <section class="view" id="view-journal" data-view="journal" aria-labelledby="h-journal" hidden></section>
 </main>
 
-<p class="note">Paper trading only - no real orders are sent. Data: NSE, Yahoo Finance, Bybit, Deribit; model prices are clearly labelled.</p>
-<div id="msgs" role="status" aria-live="polite"></div>
+<p class="sim-foot">Paper trading simulation. Virtual money only: no real orders are placed and no real money moves. Market data is polled from public feeds and may be delayed.</p>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
-<script src="/static/app.js"></script>
+<nav class="bottomnav" aria-label="Main (compact)">
+  <a href="#/terminal" data-route="terminal"><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg>Terminal</a>
+  <a href="#/portfolio" data-route="portfolio"><svg class="ic" aria-hidden="true"><use href="#i-portfolio"/></svg>Portfolio</a>
+  <a href="#/analytics" data-route="analytics"><svg class="ic" aria-hidden="true"><use href="#i-analytics"/></svg>Analytics</a>
+  <a href="#/journal" data-route="journal"><svg class="ic" aria-hidden="true"><use href="#i-journal"/></svg>Journal</a>
+</nav>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite" aria-relevant="additions"></div>
 </body>
 </html>

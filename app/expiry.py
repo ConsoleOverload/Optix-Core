@@ -107,8 +107,22 @@ def calendar_dates(calendar: str, today: dt.date) -> List[dt.date]:
     return sorted(out)
 
 
-def build_expiries(dates: Iterable[dt.date], desk: str, now: Optional[int] = None, limit: int = 10) -> List[dict]:
-    """Turn dates into expiry dicts, dropping any whose expiry timestamp has passed."""
+def _shifted_from(d: dt.date, std_weekday: Optional[int]) -> Optional[dt.date]:
+    """For an exchange whose contracts normally expire on `std_weekday`, return the regular date
+    an expiry was moved from (holiday shifts move it to the previous trading day)."""
+    if std_weekday is None or d.weekday() == std_weekday:
+        return None
+    for i in range(1, 7):
+        c = d + dt.timedelta(days=i)
+        if c.weekday() == std_weekday:
+            return c
+    return None
+
+
+def build_expiries(dates: Iterable[dt.date], desk: str, now: Optional[int] = None, limit: int = 10,
+                   std_weekday: Optional[int] = None) -> List[dict]:
+    """Turn dates into expiry dicts, dropping any whose expiry timestamp has passed.
+    `std_weekday` (NSE: Tuesday, BSE: Thursday) marks holiday-shifted expiries."""
     now = now if now is not None else now_ms()
     ds = sorted(set(dates))
     live = [d for d in ds if ts_for(desk, d) > now][:limit]
@@ -116,19 +130,59 @@ def build_expiries(dates: Iterable[dt.date], desk: str, now: Optional[int] = Non
     for d in ds:
         last_in_month[(d.year, d.month)] = d
     out = []
-    for i, d in enumerate(live):
+    for d in live:
         kind = "monthly" if last_in_month[(d.year, d.month)] == d else "weekly"
         if kind == "weekly" and d.weekday() != (4 if desk == "GL" else d.weekday()):
             kind = "daily"  # crypto dailies (non-Friday, non-month-end)
         ts = ts_for(desk, d)
+        moved = _shifted_from(d, std_weekday) if desk == "IN" else None
         out.append({
             "code": d.isoformat(),
             "label": d.strftime("%d %b %y"),
             "kind": kind,
             "ts": ts,
             "tz": "15:30 IST" if desk == "IN" else "08:00 UTC",
+            "shifted_from": moved.isoformat() if moved else None,
         })
     return out
+
+
+NSE_OPEN, NSE_PREOPEN = dt.time(9, 15), dt.time(9, 0)
+
+
+def _next_nse_open(d: dt.date) -> int:
+    while not is_nse_trading_day(d):
+        d += dt.timedelta(days=1)
+    return ts_ms(d, NSE_OPEN, IST)
+
+
+def session(desk: str, kind: str, now: Optional[int] = None) -> dict:
+    """Trading-session state by the regular schedule, judged on the server clock.
+    NSE/BSE: 09:00 pre-open, 09:15-15:30 IST, Mon-Fri except known holidays."""
+    now = now if now is not None else now_ms()
+    if desk != "IN":
+        if kind == "metal":
+            return {"state": "24x7", "label": "24/7 reference",
+                    "detail": "Gold is referenced to Bybit's XAUT index, which trades around the clock. "
+                              "The over-the-counter gold market itself closes at weekends.",
+                    "next_ts": None}
+        return {"state": "24x7", "label": "Trades 24/7",
+                "detail": "Crypto options and perpetuals trade around the clock.", "next_ts": None}
+    t = dt.datetime.fromtimestamp(now / 1000, IST)
+    d, tod = t.date(), t.time()
+    detail = ("NSE/BSE regular hours: 09:15-15:30 IST, Monday to Friday. Judged by schedule: "
+              "exchange holidays other than fixed national holidays may not be reflected.")
+    if is_nse_trading_day(d):
+        if NSE_PREOPEN <= tod < NSE_OPEN:
+            return {"state": "pre_open", "label": "Pre-open", "detail": detail,
+                    "next_ts": ts_ms(d, NSE_OPEN, IST)}
+        if NSE_OPEN <= tod < NSE_CUTOFF:
+            return {"state": "open", "label": "Market open", "detail": detail, "next_ts": nse_ts(d)}
+        if tod < NSE_PREOPEN:
+            return {"state": "closed", "label": "Market closed", "detail": detail,
+                    "next_ts": ts_ms(d, NSE_OPEN, IST)}
+    return {"state": "closed", "label": "Market closed", "detail": detail,
+            "next_ts": _next_nse_open(d + dt.timedelta(days=1))}
 
 
 def code_to_ts(code: str, desk: str) -> Optional[int]:

@@ -42,7 +42,7 @@ def _parse_exp(s: str) -> dt.date:
 
 # ---------- spot / perp ----------
 def perp_ticker(symbol: str, ttl: float) -> dict:
-    """{'mark','index','last'} for a Bybit linear perp."""
+    """{'mark', 'index', 'last', 'prev', 'fetched' (ms), 'stale'} for a Bybit linear perp."""
     def fetch():
         lst = _bybit_get("tickers", {"category": "linear", "symbol": symbol}).get("list") or []
         if not lst:
@@ -50,22 +50,22 @@ def perp_ticker(symbol: str, ttl: float) -> dict:
         t = lst[0]
         return {"mark": _f(t.get("markPrice")), "index": _f(t.get("indexPrice")), "last": _f(t.get("lastPrice")),
                 "prev": _f(t.get("prevPrice24h"))}
-    val, _ = CACHE.get(("by_perp", symbol), ttl, fetch, stale_ttl=300)
-    return val
+    hit = CACHE.fetch(("by_perp", symbol), ttl, fetch, stale_ttl=300)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
-def binance_spot(symbol: str, ttl: float) -> float:
+def binance_spot(symbol: str, ttl: float) -> dict:
     if config.DISABLE_BINANCE:
         raise UpstreamError("binance disabled")
 
     def fetch():
         j = _binance.call(lambda: get_json(BINANCE + "ticker/price", {"symbol": symbol}, timeout=4))
         return float(j["price"])
-    val, _ = CACHE.get(("bn_spot", symbol), ttl, fetch, stale_ttl=300)
-    return val
+    hit = CACHE.fetch(("bn_spot", symbol), ttl, fetch, stale_ttl=300)
+    return {"price": hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
-def twelvedata_xau(ttl: float) -> float:
+def twelvedata_xau(ttl: float) -> dict:
     if not config.TWELVE_DATA_KEY:
         raise UpstreamError("no Twelve Data key")
 
@@ -76,13 +76,13 @@ def twelvedata_xau(ttl: float) -> float:
             raise UpstreamError(f"twelvedata: {j.get('message', 'no price')}")
         return float(j["price"])
     # free tier is 8 req/min: never refresh faster than every 10s
-    val, _ = CACHE.get(("td_xau",), max(ttl, 10), fetch, stale_ttl=600)
-    return val
+    hit = CACHE.fetch(("td_xau",), max(ttl, 10), fetch, stale_ttl=600)
+    return {"price": hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
 # ---------- options ----------
-def bybit_options(base: str, ttl: float) -> Dict[dt.date, Dict[float, Dict]]:
-    """{expiry_date: {strike: {'C': quote, 'P': quote}}} plus underlying under key 'underlying'."""
+def bybit_options(base: str, ttl: float) -> Dict:
+    """{'chains': {expiry_date: {strike: {'C': quote, 'P': quote}}}, 'underlying', 'fetched', 'stale'}."""
     def fetch():
         lst = _bybit_get("tickers", {"category": "option", "baseCoin": base}).get("list") or []
         out: Dict = {}
@@ -101,6 +101,7 @@ def bybit_options(base: str, ttl: float) -> Dict[dt.date, Dict[float, Dict]]:
                 continue
             und = und or _f(t.get("underlyingPrice")) or _f(t.get("indexPrice"))
             iv = _f(t.get("markIv"))
+            chg = _f(t.get("change24h"))
             out.setdefault(exp, {}).setdefault(k, {})[cp] = {
                 "mark": _f(t.get("markPrice")),
                 "bid": _f(t.get("bid1Price")) or None,
@@ -110,13 +111,14 @@ def bybit_options(base: str, ttl: float) -> Dict[dt.date, Dict[float, Dict]]:
                 "delta": _f(t.get("delta")), "gamma": _f(t.get("gamma")),
                 "theta": _f(t.get("theta")), "vega": _f(t.get("vega")),
                 "oi": _f(t.get("openInterest")), "volume": _f(t.get("volume24h")),
+                "chg_pct": chg * 100 if chg is not None else None,  # rolling 24h
                 "fwd": _f(t.get("underlyingPrice")),
             }
         if not out:
             raise UpstreamError(f"bybit: no options for {base}")
         return {"chains": out, "underlying": und}
-    val, _ = CACHE.get(("by_opt", base), ttl, fetch, stale_ttl=120)
-    return val
+    hit = CACHE.fetch(("by_opt", base), ttl, fetch, stale_ttl=120)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
 def deribit_options(base: str, ttl: float) -> Dict:
@@ -156,13 +158,14 @@ def deribit_options(base: str, ttl: float) -> Dict:
                 "ltp": conv(_f(r.get("last"))),
                 "iv": _f(r.get("mark_iv")),
                 "oi": _f(r.get("open_interest")), "volume": _f(r.get("volume")),
+                "chg_pct": _f(r.get("price_change")),  # rolling 24h, percent
                 "fwd": u,
             }
         if not out:
             raise UpstreamError(f"deribit: no options for {base}")
         return {"chains": out, "underlying": und}
-    val, _ = CACHE.get(("der_opt", base), ttl, fetch, stale_ttl=180)
-    return val
+    hit = CACHE.fetch(("der_opt", base), ttl, fetch, stale_ttl=180)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
 # ---------- settlement ----------

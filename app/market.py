@@ -1,7 +1,9 @@
 """Unified market data: spot, option chains (live or Black-Scholes model) and settlement prices.
 
-Every chain response has the same shape whatever the source, so the frontend never needs to
-know where data came from. Source order:
+Every chain response has the same shape whatever the source. Each cell says where its mark, IV
+and Greeks came from (exchange, bid/ask midpoint, last trade or Black-Scholes model), and the
+chain reports when its data was produced and whether it is live, model or stale. Nothing that
+was not quoted by an exchange is presented as a quote: missing bid/ask stay empty. Source order:
   NSE indices & stocks : NSE option-chain-v3 (live)      -> model anchored to Yahoo spot + India VIX / realised vol
   SENSEX (BSE)         : model anchored to Yahoo ^BSESN + India VIX
   SOL / BTC / ETH      : Bybit options (live, with Greeks) -> Deribit options -> model
@@ -41,60 +43,89 @@ def _remember(sym: str, price: float, source: str) -> None:
         log.warning("could not persist last price for %s: %s", sym, e)
 
 
+def _perp_index(symbol: str, ttl: float) -> dict:
+    t = crypto.perp_ticker(symbol, ttl)
+    return {"price": t["index"], "fetched": t["fetched"], "stale": t["stale"]}
+
+
 def _spot_sources(inst: Instrument):
+    """Yields (name, fn) in priority order; fn returns {'price','fetched','stale'[, 'time']}."""
     ttl = config.SPOT_TTL
     if inst.kind == "crypto":
-        yield "Bybit index", lambda: crypto.perp_ticker(inst.perp, ttl)["index"]
+        yield "Bybit index", lambda: _perp_index(inst.perp, ttl)
         yield "Binance spot", lambda: crypto.binance_spot(f"{inst.sym}USDT", ttl)
-        yield "Yahoo Finance", lambda: yahoo.quote_price(inst.yahoo, ttl)[0]["price"]
+        yield "Yahoo Finance", lambda: yahoo.quote_price(inst.yahoo, ttl)
     elif inst.kind == "metal":
         if config.TWELVE_DATA_KEY:
             yield "Twelve Data XAU/USD", lambda: crypto.twelvedata_xau(ttl)
-        yield "Bybit XAUT index (1 oz gold)", lambda: crypto.perp_ticker("XAUTUSDT", ttl)["index"]
-        yield "Yahoo COMEX gold (GC=F)", lambda: yahoo.quote_price(inst.yahoo, ttl)[0]["price"]
+        yield "Bybit XAUT index (1 oz gold token)", lambda: _perp_index("XAUTUSDT", ttl)
+        yield "Yahoo COMEX gold futures (GC=F)", lambda: yahoo.quote_price(inst.yahoo, ttl)
     else:
-        yield "Yahoo Finance", lambda: yahoo.quote_price(inst.yahoo, ttl)[0]["price"]
+        yield "Yahoo Finance", lambda: yahoo.quote_price(inst.yahoo, ttl)
 
 
 def get_spot(inst: Instrument) -> dict:
-    errors = []
+    """{'price', 'source', 'stale', 'time' (price as-of, ms), 'fetched' (ms)}.
+    A source that can only serve an old cached value is used only if no source has fresh data."""
+    errors, fallback = [], None
     for name, fn in _spot_sources(inst):
         try:
-            px = fn()
-            if px and px > 0:
-                _remember(inst.sym, float(px), name)
-                return {"price": float(px), "source": name, "stale": False, "time": int(time.time() * 1000)}
+            r = fn()
         except Exception as e:
             errors.append(f"{name}: {e}")
+            continue
+        px = r.get("price")
+        if not px or px <= 0:
+            continue
+        out = {"price": float(px), "source": name, "stale": bool(r.get("stale")),
+               "time": int(r.get("time") or r.get("fetched") or time.time() * 1000),
+               "fetched": int(r.get("fetched") or time.time() * 1000)}
+        if not out["stale"]:
+            _remember(inst.sym, out["price"], name)
+            return out
+        fallback = fallback or out
+    if fallback:
+        fallback["source"] += " (cached: feed unavailable)"
+        return fallback
     row = db.get_last_price(inst.sym)
     if row:
-        return {"price": row["price"], "source": f"last known ({row['source']})", "stale": True, "time": row["ts"],
-                "errors": errors}
+        return {"price": row["price"], "source": f"last known price ({row['source']})", "stale": True,
+                "time": row["ts"], "fetched": row["ts"], "errors": errors}
     raise NoData(f"No price available for {inst.sym}. " + "; ".join(errors)[:400])
 
 
 def prev_close(inst: Instrument) -> Optional[float]:
+    """Reference for the day's change: previous close (NSE/BSE, gold) or price 24h ago (crypto)."""
     try:
         if inst.kind == "crypto":
             return crypto.perp_ticker(inst.perp, config.SPOT_TTL).get("prev")
-        return yahoo.quote_price(inst.yahoo, config.SPOT_TTL)[0].get("prev_close")
+        return yahoo.quote_price(inst.yahoo, config.SPOT_TTL).get("prev_close")
     except Exception:
         return None
 
 
-def perp_price(inst: Instrument) -> Optional[float]:
+def perp_info(inst: Instrument) -> Optional[dict]:
+    """Bybit perpetual mark price for instruments that have a perp ticket."""
     if not inst.perp:
         return None
     try:
-        return crypto.perp_ticker(inst.perp, config.SPOT_TTL)["mark"]
+        t = crypto.perp_ticker(inst.perp, config.SPOT_TTL)
     except Exception:
         return None
+    if not t.get("mark"):
+        return None
+    return {"mark": t["mark"], "symbol": inst.perp, "fetched": t["fetched"], "stale": t["stale"]}
+
+
+def perp_price(inst: Instrument) -> Optional[float]:
+    info = perp_info(inst)
+    return info["mark"] if info else None
 
 
 # ------------------------------------------------------------------ volatility anchors
 def _vix() -> Optional[float]:
     try:
-        return yahoo.quote_price("^INDIAVIX", 60)[0]["price"] / 100.0
+        return yahoo.quote_price("^INDIAVIX", 60)["price"] / 100.0
     except Exception:
         return None
 
@@ -112,7 +143,7 @@ def model_atm_vol(inst: Instrument) -> Tuple[float, str]:
         return ((v * 1.6) if v else 0.28), "India VIX x1.6" if v else "default 28%"
     if inst.kind == "metal":
         try:
-            return yahoo.quote_price("^GVZ", 300)[0]["price"] / 100.0, "CBOE Gold VIX"
+            return yahoo.quote_price("^GVZ", 300)["price"] / 100.0, "CBOE Gold VIX"
         except Exception:
             return 0.16, "default 16%"
     rv = yahoo.realized_vol(inst.yahoo)
@@ -147,9 +178,19 @@ def _pick_expiry(exps: List[dict], requested: Optional[str], desk: str) -> Tuple
     return exps[0], None, None
 
 
+def _pos(x) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
 def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes: Dict[float, dict],
               atm_iv: Optional[float], step: float, n_side: int, fwd: Optional[float] = None) -> dict:
-    """Merge live quotes with the model: every strike gets mark, bid/ask, IV and Greeks."""
+    """Merge exchange quotes with the model. Every strike gets a mark, IV and Greeks; each cell's
+    `src` says which values are exchange-reported and which are Black-Scholes. Bid/ask/last are
+    only ever exchange values (None when the exchange did not quote them)."""
     now = expiry.now_ms()
     T = bs.years_to(chosen["ts"], now)
     r = RATE[inst.currency]
@@ -169,43 +210,78 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
             atm_iv = statistics.median(ivs) / 100.0
     atm_iv = atm_iv or 0.2
     skew = 0.08 if inst.kind in ("index", "stock") else 0.02
-    rows, modelled = [], 0
+    rows = []
+    counts = {"mark": {}, "iv": {}, "greeks": {}}
     for K in strikes:
         row = {"k": K}
         for cp in ("C", "P"):
             q = dict((quotes.get(K) or {}).get(cp) or {})
-            iv = q.get("iv")
-            sigma = iv / 100.0 if iv and iv > 0 else bs.smile_vol(atm_iv, F, K, T, skew=skew)
+            iv_x = _pos(q.get("iv"))
+            sigma = iv_x / 100.0 if iv_x else bs.smile_vol(atm_iv, F, K, T, skew=skew)
             g = bs.greeks(F, K, T, sigma, cp, r)
-            mark = q.get("mark")
-            if mark is None or mark <= 0:
-                bid, ask = q.get("bid"), q.get("ask")
-                if bid and ask and ask >= bid:
-                    mark = (bid + ask) / 2
-                elif q.get("ltp"):
-                    mark = q["ltp"]
-            if mark is None or mark <= 0 or mark < bs.intrinsic(S, K, cp) * 0.97:
-                mark = g["price"]
-                modelled += 1
+            bid, ask, ltp = _pos(q.get("bid")), _pos(q.get("ask")), _pos(q.get("ltp"))
+            if bid and ask and ask < bid:
+                bid = ask = None  # crossed book: not a usable quote
+            mark, msrc = _pos(q.get("mark")), "exchange"
+            if mark is None:
+                if bid and ask:
+                    mark, msrc = (bid + ask) / 2, "mid"
+                elif ltp:
+                    mark, msrc = ltp, "last"
+            if mark is None or mark < bs.intrinsic(S, K, cp) * 0.97:
+                mark, msrc = g["price"], "model"
             # floor at one tick so a buy is never free
             mark = max(_tick(inst.currency, mark), mark)
-            spread = max(_tick(inst.currency, mark), mark * 0.01)
+            xg = all(q.get(x) is not None for x in ("delta", "gamma", "theta", "vega"))
+            src = {"mark": msrc, "iv": "exchange" if iv_x else "model", "greeks": "exchange" if xg else "model"}
+            for k_, v_ in src.items():
+                counts[k_][v_] = counts[k_].get(v_, 0) + 1
             row[cp] = {
                 "mark": _round(inst.currency, mark),
-                "bid": _round(inst.currency, q.get("bid") or max(0.0, mark - spread / 2)),
-                "ask": _round(inst.currency, q.get("ask") or mark + spread / 2),
-                "ltp": _round(inst.currency, q.get("ltp")),
+                "bid": _round(inst.currency, bid),
+                "ask": _round(inst.currency, ask),
+                "ltp": _round(inst.currency, ltp),
                 "iv": round(sigma * 100, 2),
-                "delta": round(q["delta"] if q.get("delta") is not None else g["delta"], 4),
-                "gamma": round(q["gamma"] if q.get("gamma") is not None else g["gamma"], 6),
-                "theta": round(q["theta"] if q.get("theta") is not None else g["theta"], 4),
-                "vega": round(q["vega"] if q.get("vega") is not None else g["vega"], 4),
+                "delta": round(q["delta"] if xg else g["delta"], 4),
+                "gamma": round(q["gamma"] if xg else g["gamma"], 6),
+                "theta": round(q["theta"] if xg else g["theta"], 4),
+                "vega": round(q["vega"] if xg else g["vega"], 4),
                 "oi": q.get("oi"),
-                "quoted": bool(q.get("mark") or q.get("ltp") or q.get("bid")),
+                "volume": q.get("volume"),
+                "chg_pct": round(q["chg_pct"], 2) if q.get("chg_pct") is not None else None,
+                "quoted": bool(bid or ask or ltp or msrc == "exchange"),
+                "src": src,
             }
         rows.append(row)
     atm_k = min(strikes, key=lambda k: abs(k - S)) if strikes else None
-    return {"rows": rows, "atm_strike": atm_k, "atm_iv": round(atm_iv * 100, 2), "model_cells": modelled}
+    return {"rows": rows, "atm_strike": atm_k, "atm_iv": round(atm_iv * 100, 2),
+            "model_cells": counts["mark"].get("model", 0), "counts": counts}
+
+
+def _methods(counts: dict, venue: Optional[str], iv_anchor: Optional[str]) -> dict:
+    """Plain-language description of how marks, IV and Greeks in a chain were produced."""
+    def only(kind, v):
+        c = counts.get(kind, {})
+        return bool(c) and set(c) == {v}
+    if venue and only("greeks", "exchange"):
+        greeks = f"Exchange-reported ({venue})"
+    elif only("greeks", "model") and only("iv", "exchange"):
+        greeks = f"Black-Scholes, from {venue or 'exchange'} implied volatility"
+    elif only("greeks", "model"):
+        greeks = "Black-Scholes model" + (f" (IV anchored to {iv_anchor})" if iv_anchor else "")
+    else:
+        greeks = f"{venue or 'Exchange'} where reported, Black-Scholes elsewhere"
+    marks = counts.get("mark", {})
+    if set(marks) == {"model"}:
+        mark = "Black-Scholes model price"
+    else:
+        parts = {"exchange": f"{venue} mark price", "mid": "bid/ask midpoint", "last": "last traded price",
+                 "model": "Black-Scholes where no usable quote"}
+        mark = ", ".join(parts[k] for k in ("exchange", "mid", "last", "model") if k in marks)
+    iv = (f"{venue} implied volatility" if only("iv", "exchange") else
+          ("Model smile" + (f" anchored to {iv_anchor}" if iv_anchor else "")) if only("iv", "model") else
+          f"{venue} where reported, model smile elsewhere")
+    return {"mark": mark, "iv": iv, "greeks": greeks}
 
 
 # ------------------------------------------------------------------ per-venue chains
@@ -217,15 +293,23 @@ def _lot(inst: Instrument) -> float:
     return inst.lot
 
 
+def _std_weekday(inst: Instrument) -> Optional[int]:
+    """Weekday contracts normally expire on (NSE: Tuesday, BSE SENSEX: Thursday)."""
+    if inst.desk != "IN":
+        return None
+    return 3 if inst.calendar == "bse_sensex" else 1
+
+
 def _calendar_expiries(inst: Instrument) -> List[dict]:
     today = dt.datetime.now(expiry.IST if inst.desk == "IN" else expiry.UTC).date()
-    return expiry.build_expiries(expiry.calendar_dates(inst.calendar, today), inst.desk, limit=8)
+    return expiry.build_expiries(expiry.calendar_dates(inst.calendar, today), inst.desk, limit=8,
+                                 std_weekday=_std_weekday(inst))
 
 
 def _nse_expiries(inst: Instrument) -> Tuple[List[dict], bool]:
     try:
         ci = nse.contract_info(inst.nse)
-        exps = expiry.build_expiries(ci["expiries"], "IN", limit=8)
+        exps = expiry.build_expiries(ci["expiries"], "IN", limit=8, std_weekday=_std_weekday(inst))
         if exps:
             return exps, True
     except Exception as e:
@@ -233,28 +317,39 @@ def _nse_expiries(inst: Instrument) -> Tuple[List[dict], bool]:
     return _calendar_expiries(inst), False
 
 
+def _model_chain(inst, exps, chosen, notes, n_side, step_frac=0.0075) -> dict:
+    spot = get_spot(inst)
+    iv, ivsrc = model_atm_vol(inst)
+    S = spot["price"]
+    body = _assemble(inst, S, exps, chosen, {}, iv, inst.step or bs.nice_step(S, step_frac), n_side)
+    return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": None, "iv_anchor": ivsrc,
+            "source": f"Black-Scholes model (spot: {spot['source']}; volatility: {ivsrc})",
+            "live": False, "stale": spot["stale"], "data_time": spot.get("time") or expiry.now_ms()}
+
+
 def _chain_nse(inst, requested, n_side):
     exps, exps_live = _nse_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, "IN")
     notes = [notice] if notice else []
+    if not exps_live:
+        notes.append("Expiry dates come from the NSE rules calendar (NSE's own list was unreachable)")
     try:
         c = nse.chain(inst.nse, inst.nse_type, dt.date.fromisoformat(chosen["code"]), config.CHAIN_TTL)
         S = c["spot"]
-        _remember(inst.sym, S, "NSE")
+        if not c["stale"]:
+            _remember(inst.sym, S, "NSE option chain")
         body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side)
-        src = "NSE option chain (live)" + (" - cached" if c.get("stale") else "")
-        return S, "NSE", exps, chosen, rolled, notes, body, src, True, c.get("stale", False)
+        spot = {"price": S, "source": "NSE option chain (underlying value)", "stale": c["stale"],
+                "time": c.get("as_of") or c["fetched"], "fetched": c["fetched"]}
+        return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": "NSE", "iv_anchor": None,
+                "source": "NSE option chain", "live": True, "stale": c["stale"],
+                "data_time": c.get("as_of") or c["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
     except Exception as e:
         log.info("NSE chain failed for %s: %s", inst.sym, e)
-        notes.append("NSE live chain unavailable - prices from Black-Scholes model")
-    spot = get_spot(inst)
-    iv, ivsrc = model_atm_vol(inst)
-    step = inst.step or bs.nice_step(spot["price"])
-    body = _assemble(inst, spot["price"], exps, chosen, {}, iv, step, n_side)
-    src = f"Black-Scholes model · spot {spot['source']} · IV {ivsrc}"
-    if not exps_live:
-        notes.append("Expiry dates from the NSE rules calendar")
-    return spot["price"], spot["source"], exps, chosen, rolled, notes, body, src, False, spot["stale"]
+        notes.append("NSE option chain unavailable right now; prices come from the Black-Scholes model")
+    res = _model_chain(inst, exps, chosen, notes, n_side)
+    res.update(exps=exps, chosen=chosen, rolled=rolled)
+    return res
 
 
 def _chain_crypto(inst, requested, n_side):
@@ -279,26 +374,29 @@ def _chain_crypto(inst, requested, n_side):
         fwds = [q.get("fwd") for row in quotes.values() for q in row.values() if q.get("fwd")]
         fwd = statistics.median(fwds) if fwds else None
         body = _assemble(inst, S, exps, chosen, quotes, None, 0, n_side, fwd=fwd)
-        return S, spot["source"], exps, chosen, rolled, notes, body, f"{venue} options (live)", True, spot["stale"]
+        return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": venue, "iv_anchor": None,
+                "source": f"{venue} options", "live": True, "stale": bool(data["stale"] or spot["stale"]),
+                "data_time": data["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
     exps = _calendar_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, "GL")
     if notice:
         notes.append(notice)
-    iv, ivsrc = model_atm_vol(inst)
-    body = _assemble(inst, S, exps, chosen, {}, iv, inst.step or bs.nice_step(S, 0.02), n_side)
-    return (S, spot["source"], exps, chosen, rolled, notes, body,
-            f"Black-Scholes model · spot {spot['source']} · IV {ivsrc}", False, spot["stale"])
+    notes.append("Expiry dates follow a standard crypto calendar because no option venue was reachable")
+    res = _model_chain(inst, exps, chosen, notes, n_side, step_frac=0.02)
+    res.update(exps=exps, chosen=chosen, rolled=rolled)
+    return res
 
 
-def _chain_model(inst, requested, n_side):
-    spot = get_spot(inst)
-    S = spot["price"]
+def _chain_calendar_model(inst, requested, n_side):
     exps = _calendar_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, inst.desk)
-    iv, ivsrc = model_atm_vol(inst)
-    body = _assemble(inst, S, exps, chosen, {}, iv, inst.step or bs.nice_step(S), n_side)
-    return (S, spot["source"], exps, chosen, rolled, [notice] if notice else [], body,
-            f"Black-Scholes model · spot {spot['source']} · IV {ivsrc}", False, spot["stale"])
+    res = _model_chain(inst, exps, chosen, [notice] if notice else [], n_side)
+    res.update(exps=exps, chosen=chosen, rolled=rolled)
+    return res
+
+
+def _feed(live: bool, stale: bool) -> str:
+    return "stale" if stale else ("live" if live else "model")
 
 
 def get_chain(inst: Instrument, requested: Optional[str] = None, n_side: int = 20) -> dict:
@@ -307,24 +405,37 @@ def get_chain(inst: Instrument, requested: Optional[str] = None, n_side: int = 2
     elif inst.kind == "crypto":
         res = _chain_crypto(inst, requested, n_side)
     else:
-        res = _chain_model(inst, requested, n_side)
-    S, spot_src, exps, chosen, rolled, notes, body, src, live, stale = res
+        res = _chain_calendar_model(inst, requested, n_side)
+    spot, body, chosen = res["spot"], dict(res["body"]), res["chosen"]
+    counts = body.pop("counts")
+    perp = perp_info(inst)
+    now = expiry.now_ms()
     return {
         "sym": inst.sym, "name": inst.name, "desk": inst.desk, "currency": inst.currency, "kind": inst.kind,
-        "lot": _lot(inst), "spot": S, "spot_source": spot_src, "prev_close": prev_close(inst),
-        "perp": perp_price(inst),
-        "expiries": exps, "expiry": chosen["code"], "expiry_ts": chosen["ts"], "expiry_label": chosen["label"],
-        "rolled_from": rolled,
+        "lot": _lot(inst), "spot": res["S"], "spot_source": spot["source"], "spot_time": spot.get("time"),
+        "prev_close": prev_close(inst),
+        "perp": perp["mark"] if perp else None, "perp_symbol": perp["symbol"] if perp else None,
+        "perp_stale": perp["stale"] if perp else None,
+        "expiries": res["exps"], "expiry": chosen["code"], "expiry_ts": chosen["ts"],
+        "expiry_label": chosen["label"], "rolled_from": res["rolled"],
         **body,
-        "source": src, "live": live, "stale": stale, "notes": [n for n in notes if n],
-        "server_time": expiry.now_ms(),
+        "methods": _methods(counts, res["venue"], res["iv_anchor"]),
+        "source": res["source"], "venue": res["venue"], "live": res["live"], "stale": res["stale"],
+        "feed": _feed(res["live"], res["stale"]), "data_time": res["data_time"],
+        "session": expiry.session(inst.desk, inst.kind, now),
+        "notes": [n for n in res["notes"] if n],
+        "server_time": now,
     }
 
 
 def get_quote(inst: Instrument) -> dict:
     spot = get_spot(inst)
+    perp = perp_info(inst)
+    now = expiry.now_ms()
     return {"sym": inst.sym, "spot": spot["price"], "source": spot["source"], "stale": spot["stale"],
-            "perp": perp_price(inst), "prev_close": prev_close(inst), "server_time": expiry.now_ms()}
+            "spot_time": spot.get("time"), "perp": perp["mark"] if perp else None,
+            "perp_stale": perp["stale"] if perp else None, "prev_close": prev_close(inst),
+            "session": expiry.session(inst.desk, inst.kind, now), "server_time": now}
 
 
 # ------------------------------------------------------------------ settlement

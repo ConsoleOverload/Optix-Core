@@ -64,6 +64,24 @@ class Calendars(unittest.TestCase):
         self.assertEqual([e["code"] for e in exps], ["2026-12-29"])
         self.assertEqual(exps[0]["kind"], "monthly")
 
+    def test_holiday_shift_is_flagged(self):
+        exps = expiry.build_expiries([dt.date(2027, 1, 25), dt.date(2027, 2, 23)], "IN",
+                                     now=expiry.nse_ts(dt.date(2027, 1, 1)), std_weekday=1)
+        self.assertEqual(exps[0]["shifted_from"], "2027-01-26")   # Monday, moved from Tue 26 Jan
+        self.assertIsNone(exps[1]["shifted_from"])
+
+    def test_nse_session_by_schedule(self):
+        at = lambda d, h, m: int(dt.datetime(d.year, d.month, d.day, h, m, tzinfo=expiry.IST).timestamp() * 1000)
+        tue = dt.date(2026, 12, 22)
+        self.assertEqual(expiry.session("IN", "index", at(tue, 9, 5))["state"], "pre_open")
+        self.assertEqual(expiry.session("IN", "index", at(tue, 10, 0))["state"], "open")
+        closed = expiry.session("IN", "index", at(tue, 16, 0))
+        self.assertEqual(closed["state"], "closed")
+        self.assertEqual(closed["next_ts"], at(dt.date(2026, 12, 23), 9, 15))
+        friday_eve = expiry.session("IN", "stock", at(dt.date(2026, 12, 24), 18, 0))
+        self.assertEqual(friday_eve["next_ts"], at(dt.date(2026, 12, 28), 9, 15))  # skips 25 Dec + weekend
+        self.assertEqual(expiry.session("GL", "crypto")["state"], "24x7")
+
     def test_legacy_code(self):
         self.assertEqual(expiry.code_to_ts("061126", "GL"),
                          int(dt.datetime(2026, 11, 6, 12, tzinfo=expiry.UTC).timestamp() * 1000))
@@ -118,6 +136,36 @@ class Settlement(unittest.TestCase):
         st, events = portfolio.settle("IN", st, now=self.ts + 2)
         self.assertEqual((st["cash"], events), (cash, []))
 
+    def test_server_owns_expiry_timestamp(self):
+        """A browser-supplied expTs cannot move a contract's expiry (or force settlement)."""
+        tampered = {"u": "NIFTY", "K": 25000, "c": "C", "q": 65, "e": 1, "exp": "2030-01-01", "expTs": 1}
+        st = portfolio.validate("IN", self._state([tampered]))
+        self.assertEqual(st["pos"][0]["expTs"], expiry.nse_ts(dt.date(2030, 1, 1)))
+        st, events = portfolio.settle("IN", st, now=expiry.now_ms())
+        self.assertEqual(events, [])
+        self.assertEqual(len(st["pos"]), 1)
+
+    def test_equity_snapshots_are_sanitised(self):
+        raw = [{"t": 3, "eq": 10.0}, {"t": "x", "eq": 1}, "junk", {"t": 1, "eq": 9.0, "real": 1, "upl": -1}]
+        st = portfolio.validate("IN", dict(self._state([]), equity=raw))
+        self.assertEqual([p["t"] for p in st["equity"]], [1, 3])
+        many = [{"t": i + 1, "eq": 1.0} for i in range(portfolio.MAX_EQUITY + 10)]
+        self.assertEqual(len(portfolio.validate("IN", dict(self._state([]), equity=many))["equity"]),
+                         portfolio.MAX_EQUITY)
+
+    def test_stale_save_is_refused(self):
+        """A save based on an old revision must not overwrite newer data."""
+        from app import auth
+        uid = auth.create_guest()["id"]
+        first, _ = portfolio.save(uid, "IN", self._state([]))
+        newer = dict(first, cash=first["cash"] - 100)
+        second, _ = portfolio.save(uid, "IN", newer)
+        self.assertEqual(second["rev"], first["rev"] + 1)
+        with self.assertRaises(portfolio.Conflict) as cm:
+            portfolio.save(uid, "IN", dict(first, cash=1.0))       # still on the old revision
+        self.assertEqual(cm.exception.state["cash"], newer["cash"])
+        self.assertEqual(db.get_portfolio(uid, "IN")["cash"], newer["cash"])
+
     def test_validate_rejects_wrong_desk(self):
         with self.assertRaises(portfolio.StateError):
             portfolio.validate("IN", self._state([{"u": "SOL", "K": 50, "c": "C", "q": 1, "e": 1}]))
@@ -149,10 +197,53 @@ class Fallbacks(unittest.TestCase):
                 mock.patch.object(market, "get_spot", return_value={"price": 54.0, "source": "t", "stale": False}), \
                 mock.patch.object(market, "model_atm_vol", return_value=(0.8, "t")), \
                 mock.patch.object(market, "prev_close", return_value=None), \
-                mock.patch.object(market, "perp_price", return_value=None):
+                mock.patch.object(market, "perp_info", return_value=None):
             c = market.get_chain(inst)
         self.assertIn("Black-Scholes", c["source"])
         self.assertTrue(len(c["rows"]) > 10)
+        self.assertEqual(c["feed"], "model")
+
+    def test_model_cells_have_no_invented_quotes(self):
+        """Without an exchange quote, bid/ask/last stay empty and every value is marked as model."""
+        inst = resolve("XAUUSD")
+        exps = expiry.build_expiries([dt.date(2030, 1, 4)], "GL")
+        body = market._assemble(inst, 3600.0, exps, exps[0], {}, 0.16, 25, 5)
+        for row in body["rows"]:
+            for cp in ("C", "P"):
+                cell = row[cp]
+                self.assertIsNone(cell["bid"]); self.assertIsNone(cell["ask"]); self.assertIsNone(cell["ltp"])
+                self.assertEqual(cell["src"], {"mark": "model", "iv": "model", "greeks": "model"})
+                self.assertFalse(cell["quoted"])
+
+    def test_exchange_cells_keep_their_provenance(self):
+        inst = resolve("SOL")
+        exps = expiry.build_expiries([dt.date(2030, 1, 4)], "GL")
+        q = {54.0: {"C": {"mark": 1.2, "bid": 1.1, "ask": 1.3, "iv": 80.0, "delta": 0.5, "gamma": 0.1,
+                          "theta": -0.05, "vega": 0.07},
+                    "P": {"bid": 1.0, "ask": 1.2, "iv": 82.0}}}
+        body = market._assemble(inst, 54.0, exps, exps[0], q, None, 0, 1)
+        row = body["rows"][0]
+        self.assertEqual(row["C"]["src"], {"mark": "exchange", "iv": "exchange", "greeks": "exchange"})
+        self.assertEqual(row["P"]["src"], {"mark": "mid", "iv": "exchange", "greeks": "model"})
+        self.assertAlmostEqual(row["P"]["mark"], 1.1)
+
+    def test_fresh_spot_source_beats_stale_cache(self):
+        inst = resolve("SOL")
+        stale = {"price": 50.0, "fetched": 1, "stale": True}
+        fresh = {"price": 54.0, "fetched": 2, "stale": False}
+        with mock.patch.object(market, "_spot_sources",
+                               return_value=iter([("A", lambda: stale), ("B", lambda: fresh)])), \
+                mock.patch.object(market, "_remember"):
+            s = market.get_spot(inst)
+        self.assertEqual((s["price"], s["source"], s["stale"]), (54.0, "B", False))
+
+    def test_only_stale_sources_report_stale(self):
+        inst = resolve("SOL")
+        stale = {"price": 50.0, "fetched": 1, "stale": True}
+        with mock.patch.object(market, "_spot_sources", return_value=iter([("A", lambda: stale)])):
+            s = market.get_spot(inst)
+        self.assertTrue(s["stale"])
+        self.assertIn("cached", s["source"])
 
     def test_expired_request_rolls_forward(self):
         exps = expiry.build_expiries([dt.date(2030, 1, 1), dt.date(2030, 1, 8)], "IN")

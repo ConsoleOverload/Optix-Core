@@ -88,8 +88,18 @@ def contract_info(symbol: str) -> Dict:
     return val
 
 
+def _parse_ts(s) -> Optional[int]:
+    """NSE 'records.timestamp' ('16-Dec-2026 15:45:00', IST) -> epoch ms."""
+    try:
+        d = dt.datetime.strptime(str(s), "%d-%b-%Y %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    return int(d.replace(tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30))).timestamp() * 1000)
+
+
 def chain(symbol: str, kind: str, expiry: dt.date, ttl: float) -> Dict:
-    """Returns {'spot': float, 'rows': {strike: {'C': {...}, 'P': {...}}}, 'time': ms}."""
+    """Returns {'spot', 'rows': {strike: {'C': {...}, 'P': {...}}}, 'as_of' (exchange time, ms),
+    'fetched' (ms), 'stale'}."""
     def fetch():
         j = _api("option-chain-v3", {"type": kind, "symbol": symbol,
                                      "expiry": expiry.strftime("%d-%b-%Y")})
@@ -115,16 +125,15 @@ def chain(symbol: str, kind: str, expiry: dt.date, ttl: float) -> Dict:
                     "oi": leg.get("openInterest"),
                     "volume": leg.get("totalTradedVolume"),
                     "chg": leg.get("change"),
+                    "chg_pct": leg.get("pChange"),  # vs previous close
                 }
             if row:
                 rows[float(k)] = row
         if not rows or not spot:
             raise UpstreamError(f"NSE: empty chain for {symbol} {expiry}")
-        return {"spot": float(spot), "rows": rows, "time": int(time.time() * 1000)}
-    val, stale = CACHE.get(("nse_chain", symbol, expiry.isoformat()), ttl, fetch, stale_ttl=180)
-    val = dict(val)
-    val["stale"] = stale
-    return val
+        return {"spot": float(spot), "rows": rows, "as_of": _parse_ts(rec.get("timestamp"))}
+    hit = CACHE.fetch(("nse_chain", symbol, expiry.isoformat()), ttl, fetch, stale_ttl=180)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
 def lot_sizes() -> Dict[str, float]:

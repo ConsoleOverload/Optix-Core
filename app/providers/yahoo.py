@@ -2,7 +2,7 @@
 gold futures, CBOE Gold VIX and as a last-resort crypto spot."""
 import math
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional
 from urllib.parse import quote
 
 from ..net import CACHE, breaker, get_json
@@ -22,8 +22,8 @@ def _chart(ticker: str, **params) -> dict:
     return _br.call(go)
 
 
-def quote_price(ticker: str, ttl: float = 8) -> Tuple[dict, bool]:
-    """{'price','prev_close','time','currency'}"""
+def quote_price(ticker: str, ttl: float = 8) -> dict:
+    """{'price', 'prev_close', 'time' (last trade, ms), 'currency', 'fetched' (ms), 'stale'}"""
     def fetch():
         r = _chart(ticker, range="1d", interval="5m")
         m = r.get("meta") or {}
@@ -33,7 +33,8 @@ def quote_price(ticker: str, ttl: float = 8) -> Tuple[dict, bool]:
         return {"price": float(px), "prev_close": m.get("chartPreviousClose") or m.get("previousClose"),
                 "time": int((m.get("regularMarketTime") or time.time()) * 1000),
                 "currency": m.get("currency")}
-    return CACHE.get(("yq", ticker), ttl, fetch)
+    hit = CACHE.fetch(("yq", ticker), ttl, fetch)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
 def daily_closes(ticker: str, rng: str = "3mo") -> List[float]:

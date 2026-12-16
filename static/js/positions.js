@@ -1,0 +1,118 @@
+// Positions / orders tables shared by the terminal workspace and the Portfolio view.
+// Rows are keyed by position id: polls update cells in place, so typing a stop-loss is never lost.
+import { S, deskOf } from './state.js';
+import { serverNow } from './api.js';
+import { priceInfo, greeksOf, lotOf, levOf } from './pricing.js';
+import { esc, icon, money, px, qty, pct, tone, contract, shortDate, countdown, localDateTime, expiryLong } from './util.js';
+
+const SRC_NOTE = { model: 'Black-Scholes estimate', intrinsic: 'Expired: intrinsic value, settlement pending', spot: 'Spot price (perpetual mark unavailable)' };
+
+export function expPill(x) {
+  if (x.c === 'F') return `<span class="pill">Perp${x.lev ? ' · ' + x.lev + '×' : ''}</span>`;
+  const expired = x.expTs && serverNow() >= x.expTs;
+  const title = x.expTs ? `Expires ${expiryLong(x.expTs, deskOf(x.u))}` : '';
+  return `<span class="pill ${expired ? 'warn' : ''}" title="${esc(title)}">${esc(x.exp ? shortDate(x.exp) : x.expLabel || '')}${expired ? ' · settling' : ''}</span>`;
+}
+
+export function sortPositions(list, sort) {
+  const out = list.slice();
+  if (!sort) return out;
+  const dir = sort.dir === 'asc' ? 1 : -1;
+  const val = p => {
+    if (sort.key === 'contract') return contract(p) + (p.exp || '');
+    if (sort.key === 'pl') { const i = priceInfo(p.u, p.K, p.c, p.exp, p.expTs); return i ? (i.v - p.e) * p.q : 0; }
+    if (sort.key === 'expiry') return p.expTs || Infinity;
+    return 0;
+  };
+  return out.sort((a, b) => { const x = val(a), y = val(b); return (x > y ? 1 : x < y ? -1 : 0) * dir; });
+}
+
+const sortTh = (key, label, sort, cls = '') => {
+  const s = sort && sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+  return `<th class="${cls}" aria-sort="${s}" scope="col"><button type="button" class="th-sort" data-sort="${key}">${label}</button></th>`;
+};
+
+/** full=true adds value and Greek columns (Portfolio). */
+export function positionsTable(list, dk, { full = false, sort = null, emptyHtml = '' } = {}) {
+  if (!list.length) return emptyHtml;
+  const rows = sortPositions(list, sort).map(p => {
+    const long = p.q > 0;
+    const lots = p.c === 'F' ? '' : `<span class="sub-line">${qty(Math.abs(p.q) / lotOf(p.u), dk)} lot${Math.abs(p.q) / lotOf(p.u) === 1 ? '' : 's'}</span>`;
+    return `<tr data-pid="${p.id}">
+      <td class="l"><div class="contract"><b>${esc(contract(p))}</b>${expPill(p)}</div></td>
+      <td class="c"><span class="tag-side ${long ? 'buy' : 'sell'}">${long ? 'BUY' : 'SELL'}</span></td>
+      <td>${qty(p.q, dk)}${lots}</td>
+      <td>${px(p.e, dk)}</td>
+      <td data-cell="mark">—</td>
+      <td data-cell="pl">—</td>
+      ${full ? '<td data-cell="value">—</td><td data-cell="delta">—</td><td data-cell="theta">—</td><td data-cell="left">—</td>' : `
+      <td class="c"><label class="sr-only" for="sl-${p.id}">Stop-loss for ${esc(contract(p))}</label>
+        <input class="input sm num" id="sl-${p.id}" type="number" step="any" min="0" inputmode="decimal" data-level="sl" data-pid="${p.id}" data-focus="sl-${p.id}" value="${p.sl ?? ''}" placeholder="${long ? 'below' : 'above'}"></td>
+      <td class="c"><label class="sr-only" for="tp-${p.id}">Target for ${esc(contract(p))}</label>
+        <input class="input sm num" id="tp-${p.id}" type="number" step="any" min="0" inputmode="decimal" data-level="tp" data-pid="${p.id}" data-focus="tp-${p.id}" value="${p.tp ?? ''}" placeholder="${long ? 'above' : 'below'}"></td>`}
+      <td><button type="button" class="btn btn-secondary btn-sm" data-exit="${p.id}" aria-label="Exit ${esc(contract(p))}">Exit</button></td>
+    </tr>`;
+  }).join('');
+  return `<table class="tbl"><thead><tr>
+      ${sortTh('contract', 'Contract', sort, 'l')}<th class="c" scope="col">Side</th><th scope="col">Qty</th><th scope="col">Avg price</th>
+      <th scope="col" title="Current mark used for P&amp;L">Mark</th>${sortTh('pl', 'P&amp;L', sort)}
+      ${full ? '<th scope="col" title="Market value of the position (options) or unrealised P&amp;L (perps)">Value</th><th scope="col" title="Position delta in units of the underlying">Δ units</th><th scope="col" title="Time decay of the position per calendar day">Θ /day</th>' + sortTh('expiry', 'Expires in', sort)
+        : '<th class="c" scope="col" title="Closes the position automatically when the mark crosses this price">Stop-loss</th><th class="c" scope="col" title="Closes the position automatically when the mark reaches this price">Target</th>'}
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+/** Update live cells of a rendered positions table. */
+export function updatePositionCells(container, dk) {
+  const s = S.pf[dk];
+  if (!s || !container) return;
+  const byId = new Map(s.pos.map(p => [p.id, p]));
+  container.querySelectorAll('tr[data-pid]').forEach(tr => {
+    const p = byId.get(+tr.dataset.pid);
+    if (!p) return;
+    const info = priceInfo(p.u, p.K, p.c, p.exp, p.expTs);
+    const cell = n => tr.querySelector(`[data-cell="${n}"]`);
+    const mk = cell('mark'), pl = cell('pl');
+    if (!info) { mk.textContent = 'loading…'; pl.textContent = ''; return; }
+    const note = SRC_NOTE[info.src];
+    mk.innerHTML = `<span class="${note ? 'model-val' : ''}" ${note ? `title="${note}"` : ''}>${px(info.v, dk)}</span>`;
+    const v = (info.v - p.e) * p.q, r = p.e > 0 ? (info.v - p.e) / p.e * 100 * Math.sign(p.q) : 0;
+    pl.className = tone(v);
+    pl.innerHTML = `${money(v, dk, { sign: true })}<span class="sub-line">${pct(r, 1)}</span>`;
+    const val = cell('value');
+    if (val) {
+      val.textContent = money(p.c === 'F' ? v : p.q * info.v, dk);
+      const g = greeksOf(p);
+      cell('delta').textContent = g ? (p.q * g.delta).toFixed(2) : '—';
+      cell('theta').textContent = g && p.c !== 'F' ? money(p.q * g.theta, dk, { sign: true }) : '—';
+      cell('theta').className = g && p.c !== 'F' ? tone(p.q * g.theta) : '';
+      cell('left').textContent = p.c === 'F' ? '—' : countdown(p.expTs - serverNow());
+    }
+  });
+}
+
+export function ordersTable(list, dk, { emptyHtml = '' } = {}) {
+  if (!list.length) return emptyHtml;
+  return `<table class="tbl"><thead><tr><th class="l" scope="col">Placed</th><th class="l" scope="col">Contract</th><th class="c" scope="col">Side</th>
+    <th scope="col">Qty</th><th scope="col">Limit</th><th scope="col">Mark</th><th scope="col" title="How far the mark is from your limit price">Distance</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>
+    ${list.map(o => `<tr data-oid="${o.id}"><td class="l">${esc(localDateTime(o.t))}</td>
+      <td class="l"><div class="contract"><b>${esc(contract(o))}</b>${expPill(o)}</div></td>
+      <td class="c"><span class="tag-side ${o.q > 0 ? 'buy' : 'sell'}">${o.q > 0 ? 'BUY' : 'SELL'}</span></td>
+      <td>${qty(o.q, dk)}</td><td>${px(o.targetPx, dk)}</td><td data-cell="mark">—</td><td data-cell="dist">—</td>
+      <td><button type="button" class="btn btn-quiet btn-sm" data-cancel="${o.id}" aria-label="Cancel limit order for ${esc(contract(o))}">Cancel</button></td></tr>`).join('')}
+    </tbody></table>`;
+}
+
+export function updateOrderCells(container, dk) {
+  const s = S.pf[dk];
+  if (!s || !container) return;
+  const byId = new Map(s.pendingOrders.map(o => [o.id, o]));
+  container.querySelectorAll('tr[data-oid]').forEach(tr => {
+    const o = byId.get(+tr.dataset.oid);
+    if (!o) return;
+    const info = priceInfo(o.u, o.K, o.c, o.exp, o.expTs);
+    tr.querySelector('[data-cell="mark"]').textContent = info ? px(info.v, dk) : 'loading…';
+    tr.querySelector('[data-cell="dist"]').textContent = info && o.targetPx ? pct((info.v / o.targetPx - 1) * 100, 1) : '—';
+  });
+}
+
+export { icon, levOf };

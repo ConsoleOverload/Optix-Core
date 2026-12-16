@@ -1,13 +1,16 @@
 """Paper portfolio state per user per desk, with server-side expiry settlement.
 
 The browser runs the order ticket (market/limit fills, SL/TP) and saves the whole desk state.
-The server is the authority on expiry: any option whose expiry timestamp has passed is settled
+The server is the authority on expiry: each option's expiry timestamp is derived here from its
+expiry code (15:30 IST for NSE/BSE, 08:00 UTC for crypto and gold), never taken from the browser's
+clock, and any option whose expiry has passed on the server clock is settled
 at intrinsic value against the underlying's price at that timestamp (cached per contract in
 settlement_prices), on every read, on every write and from a background loop - so positions
 settle correctly even if nobody had the app open at expiry.
 """
 import logging
 import math
+import threading
 from typing import List, Tuple
 
 from . import bs, config, db, expiry, market
@@ -16,17 +19,28 @@ from .instruments import resolve
 log = logging.getLogger("paperdesk.portfolio")
 
 DESKS = ("IN", "GL")
-MAX_POS, MAX_ORDERS, MAX_JOURNAL, MAX_NOTICES = 500, 500, 5000, 50
+MAX_POS, MAX_ORDERS, MAX_JOURNAL, MAX_NOTICES, MAX_EQUITY = 500, 500, 5000, 50, 3000
 
 
 class StateError(ValueError):
     pass
 
 
+class Conflict(Exception):
+    """The desk changed on the server (another window, or an expiry settlement) since the
+    client last loaded it. Carries the current state so the client can adopt it."""
+    def __init__(self, state: dict):
+        super().__init__("This desk was changed elsewhere since it was loaded.")
+        self.state = state
+
+
+_write_lock = threading.Lock()  # one writer at a time: read-check-write must not interleave
+
+
 def fresh_state(desk: str) -> dict:
     cap = config.START_CAPITAL[desk]
     return {"cash": cap, "start": cap, "real": 0.0, "pos": [], "pendingOrders": [], "journal": [],
-            "uid": 0, "notices": [], "rev": 0}
+            "uid": 0, "notices": [], "equity": [], "rev": 0}
 
 
 def _num(x, name: str) -> float:
@@ -40,11 +54,34 @@ def _num(x, name: str) -> float:
 
 
 def _contract_ts(item: dict, desk: str):
-    """Expiry timestamp for a position/order. Prefers the explicit expTs the client stored."""
-    ts = item.get("expTs")
-    if isinstance(ts, (int, float)) and ts > 0:
-        return int(ts)
-    return expiry.code_to_ts(str(item.get("exp") or ""), desk)
+    """Authoritative expiry timestamp for a position/order, derived from its expiry code.
+    A stored expTs is only used for legacy records whose code cannot be parsed."""
+    ts = expiry.code_to_ts(str(item.get("exp") or ""), desk)
+    if ts is not None:
+        return ts
+    legacy = item.get("expTs")
+    if isinstance(legacy, (int, float)) and legacy > 0:
+        return int(legacy)
+    return None
+
+
+def _equity_points(raw) -> list:
+    """Equity snapshots recorded by the browser while the desk is open: [{t, eq, real, upl}]."""
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for e in raw[-MAX_EQUITY:]:
+        if not isinstance(e, dict):
+            continue
+        try:
+            pt = {"t": int(_num(e.get("t"), "t")), "eq": _num(e.get("eq"), "eq"),
+                  "real": _num(e.get("real", 0), "real"), "upl": _num(e.get("upl", 0), "upl")}
+        except StateError:
+            continue
+        if pt["t"] > 0:
+            out.append(pt)
+    out.sort(key=lambda x: x["t"])
+    return out
 
 
 def validate(desk: str, state: dict) -> dict:
@@ -77,12 +114,13 @@ def validate(desk: str, state: dict) -> dict:
         if not inst or inst.desk != desk:
             raise StateError(f"instrument {p.get('u')} does not belong to desk {desk}")
         p["u"] = inst.sym
-        if p["c"] != "F" and not p.get("expTs"):
+        if p["c"] != "F":
             ts = _contract_ts(p, desk)
             if ts:
-                p["expTs"] = ts
+                p["expTs"] = ts  # overwrite whatever the browser sent
     for p in out["pos"]:
         p["e"] = _num(p.get("e", 0), "entry price")
+    out["equity"] = _equity_points(state.get("equity"))
     return out
 
 
@@ -143,34 +181,48 @@ def settle(desk: str, state: dict, now: int = None) -> Tuple[dict, List[dict]]:
 
 
 def load(user_id: int, desk: str) -> Tuple[dict, List[dict]]:
-    st = db.get_portfolio(user_id, desk)
-    if st is None:
-        st = fresh_state(desk)
-        db.put_portfolio(user_id, desk, st)
-        return st, []
-    st, events = settle(desk, st)
-    if events:
-        db.put_portfolio(user_id, desk, st)
-    return st, events
+    with _write_lock:
+        st = db.get_portfolio(user_id, desk)
+        if st is None:
+            st = fresh_state(desk)
+            db.put_portfolio(user_id, desk, st)
+            return st, []
+        st, events = settle(desk, st)
+        if events:
+            db.put_portfolio(user_id, desk, st)
+        return st, events
 
 
 def save(user_id: int, desk: str, incoming: dict) -> Tuple[dict, List[dict]]:
+    """Optimistic concurrency: the client sends the `rev` it last received. If the stored desk
+    has moved on (another window saved, or the server settled an expiry), the save is refused
+    with Conflict instead of silently overwriting newer data."""
     st = validate(desk, incoming)
-    st["rev"] = int(st.get("rev", 0)) + 1
-    st, events = settle(desk, st)
-    db.put_portfolio(user_id, desk, st)
-    return st, events
+    with _write_lock:
+        stored = db.get_portfolio(user_id, desk)
+        stored_rev = int(stored.get("rev", 0)) if stored else 0
+        if stored is not None and st["rev"] < stored_rev:
+            cur, events = settle(desk, stored)
+            if events:
+                db.put_portfolio(user_id, desk, cur)
+            raise Conflict(cur)
+        st["rev"] = stored_rev + 1
+        st, events = settle(desk, st)
+        db.put_portfolio(user_id, desk, st)
+        return st, events
 
 
 def settle_all() -> int:
     """Background pass over every stored portfolio. Returns number of events."""
     n = 0
-    for user_id, desk, st in db.portfolios_with_open_options():
+    for user_id, desk, _ in db.portfolios_with_open_options():
         try:
-            st, events = settle(desk, st)
-            if events:
-                db.put_portfolio(user_id, desk, st)
-                n += len(events)
+            with _write_lock:
+                st = db.get_portfolio(user_id, desk)   # re-read under the lock
+                st, events = settle(desk, st)
+                if events:
+                    db.put_portfolio(user_id, desk, st)
+            n += len(events)
         except Exception as e:  # one bad portfolio must not stop the loop
             log.warning("settlement failed for user %s desk %s: %s", user_id, desk, e)
     return n

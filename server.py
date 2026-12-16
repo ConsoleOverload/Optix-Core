@@ -4,6 +4,7 @@ Pages
   GET  /login                      sign in / sign up / demo
   GET  /                           trading app (redirects to /login without a session)
 Market data (public, no login needed)
+  GET  /api/config                 starting capital per desk (shown on the sign-in page)
   GET  /api/instruments            indices, global assets and the Nifty 50, for the selector
   GET  /api/chain?sym=&expiry=     spot, expiries and a full option chain with Greeks
   GET  /api/quote?sym=             spot (and perp mark where available)
@@ -25,7 +26,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import auth, config, db, market, portfolio
+from app import auth, config, db, expiry, market, portfolio
 from app.instruments import ALL, resolve
 from app.net import BREAKERS
 
@@ -74,6 +75,11 @@ async def _auth_err(_req, exc: auth.AuthError):
     return JSONResponse({"error": str(exc)}, status_code=exc.status)
 
 
+@app.exception_handler(portfolio.Conflict)
+async def _conflict(_req, exc: portfolio.Conflict):
+    return JSONResponse({"error": str(exc), "state": exc.state, "server_time": expiry.now_ms()}, status_code=409)
+
+
 @app.exception_handler(portfolio.StateError)
 async def _state_err(_req, exc: portfolio.StateError):
     return JSONResponse({"error": str(exc)}, status_code=422)
@@ -102,6 +108,12 @@ def login_page(request: Request):
 
 
 # ------------------------------------------------------------------ market data
+@app.get("/api/config")
+def public_config():
+    return {"start_capital": config.START_CAPITAL, "currencies": {"IN": "INR", "GL": "USD"},
+            "server_time": expiry.now_ms()}
+
+
 @app.get("/api/instruments")
 def instruments():
     return {"instruments": [i.public() for i in ALL]}
@@ -190,7 +202,7 @@ def get_portfolios(user: dict = Depends(require_user)):
     for desk in portfolio.DESKS:
         out[desk], ev = portfolio.load(user["id"], desk)
         events += ev
-    return {"portfolios": out, "events": events}
+    return {"portfolios": out, "events": events, "server_time": expiry.now_ms()}
 
 
 @app.put("/api/portfolio/{desk}")
@@ -198,7 +210,7 @@ def put_portfolio(desk: str, body: dict = Body(...), user: dict = Depends(requir
     if desk not in portfolio.DESKS:
         raise HTTPException(status_code=404, detail="unknown desk")
     state, events = portfolio.save(user["id"], desk, body)
-    return {"state": state, "events": events}
+    return {"state": state, "events": events, "server_time": expiry.now_ms()}
 
 
 @app.post("/api/portfolio/settle")
