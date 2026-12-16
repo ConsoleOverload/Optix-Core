@@ -1,0 +1,160 @@
+"""NSE India public option-chain API, proxied server-side.
+
+The browser cannot call NSE directly (CORS + Akamai cookie checks). We keep one cookie session:
+hit the option-chain HTML page first to receive cookies, then call the JSON API with a matching
+Referer. Requests are serialised and spaced, sessions are refreshed every few minutes, and a
+circuit breaker stops hammering NSE when it blocks us (callers then fall back to the model).
+"""
+import csv
+import datetime as dt
+import io
+import threading
+import time
+from typing import Dict, List, Optional
+
+import requests
+
+from .. import config
+from ..net import CACHE, UA, UpstreamError, breaker
+
+HOME = "https://www.nseindia.com/option-chain"
+API = "https://www.nseindia.com/api/"
+LOTS_CSV = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
+
+_br = breaker("nse", threshold=2, cooldown=120)
+_lock = threading.Lock()
+_sess: Optional[requests.Session] = None
+_sess_at = 0.0
+_last_call = 0.0
+MIN_GAP = 0.35       # seconds between NSE requests
+SESSION_AGE = 240    # refresh cookies every 4 minutes
+
+
+def _new_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/json,*/*",
+    })
+    r = s.get(HOME, timeout=10)
+    r.raise_for_status()
+    return s
+
+
+def _api(path: str, params: dict) -> dict:
+    if config.DISABLE_NSE:
+        raise UpstreamError("NSE disabled by DISABLE_NSE")
+
+    def go():
+        global _sess, _sess_at, _last_call
+        with _lock:
+            for attempt in (0, 1):
+                if _sess is None or time.time() - _sess_at > SESSION_AGE or attempt == 1:
+                    _sess, _sess_at = _new_session(), time.time()
+                gap = MIN_GAP - (time.time() - _last_call)
+                if gap > 0:
+                    time.sleep(gap)
+                _last_call = time.time()
+                r = _sess.get(API + path, params=params, timeout=10,
+                              headers={"Referer": HOME, "Accept": "application/json"})
+                if r.status_code in (401, 403) and attempt == 0:
+                    continue  # cookies rejected: new session, retry once
+                r.raise_for_status()
+                try:
+                    return r.json()
+                except ValueError:
+                    if attempt == 0:
+                        continue
+                    raise UpstreamError("NSE returned non-JSON (blocked?)")
+        raise UpstreamError("NSE unavailable")
+    return _br.call(go)
+
+
+def _parse_date(s: str) -> dt.date:
+    return dt.datetime.strptime(s, "%d-%b-%Y").date()
+
+
+def contract_info(symbol: str) -> Dict:
+    """{'expiries': [date...], 'strikes': [float...]} - cached 6h (stale up to 2 days)."""
+    def fetch():
+        j = _api("option-chain-contract-info", {"symbol": symbol})
+        exps = [_parse_date(x) for x in j.get("expiryDates") or []]
+        if not exps:
+            raise UpstreamError(f"NSE: no expiries for {symbol}")
+        strikes = sorted({float(x) for x in j.get("strikePrice") or []})
+        return {"expiries": exps, "strikes": strikes}
+    val, _ = CACHE.get(("nse_ci", symbol), 6 * 3600, fetch, stale_ttl=2 * 86400)
+    return val
+
+
+def chain(symbol: str, kind: str, expiry: dt.date, ttl: float) -> Dict:
+    """Returns {'spot': float, 'rows': {strike: {'C': {...}, 'P': {...}}}, 'time': ms}."""
+    def fetch():
+        j = _api("option-chain-v3", {"type": kind, "symbol": symbol,
+                                     "expiry": expiry.strftime("%d-%b-%Y")})
+        rec = j.get("records") or {}
+        spot = rec.get("underlyingValue")
+        rows: Dict[float, Dict] = {}
+        for item in rec.get("data") or []:
+            k = item.get("strikePrice")
+            if k is None:
+                continue
+            row = {}
+            for side, key in (("CE", "C"), ("PE", "P")):
+                leg = item.get(side) or {}
+                if not leg.get("identifier"):
+                    continue
+                if spot is None and leg.get("underlyingValue"):
+                    spot = leg["underlyingValue"]
+                row[key] = {
+                    "ltp": leg.get("lastPrice") or None,
+                    "bid": leg.get("buyPrice1") or None,
+                    "ask": leg.get("sellPrice1") or None,
+                    "iv": leg.get("impliedVolatility") or None,
+                    "oi": leg.get("openInterest"),
+                    "volume": leg.get("totalTradedVolume"),
+                    "chg": leg.get("change"),
+                }
+            if row:
+                rows[float(k)] = row
+        if not rows or not spot:
+            raise UpstreamError(f"NSE: empty chain for {symbol} {expiry}")
+        return {"spot": float(spot), "rows": rows, "time": int(time.time() * 1000)}
+    val, stale = CACHE.get(("nse_chain", symbol, expiry.isoformat()), ttl, fetch, stale_ttl=180)
+    val = dict(val)
+    val["stale"] = stale
+    return val
+
+
+def lot_sizes() -> Dict[str, float]:
+    """Official F&O lot sizes for the current month, from NSE's public archive CSV."""
+    def fetch():
+        r = requests.get(LOTS_CSV, timeout=10, headers={"User-Agent": UA})
+        r.raise_for_status()
+        out = {}
+        rows = list(csv.reader(io.StringIO(r.text)))
+        for row in rows[1:]:
+            if len(row) < 3:
+                continue
+            sym, lot = row[1].strip(), row[2].strip()
+            if sym and lot.replace(".", "", 1).isdigit():
+                out[sym] = float(lot)
+        if not out:
+            raise UpstreamError("NSE lot file empty")
+        return out
+    if config.DISABLE_NSE:
+        return {}
+    try:
+        val, _ = CACHE.get(("nse_lots",), 12 * 3600, fetch, stale_ttl=7 * 86400)
+        return val
+    except Exception:
+        return {}
+
+
+def strikes_near(all_strikes: List[float], spot: float, n: int) -> List[float]:
+    if not all_strikes:
+        return []
+    i = min(range(len(all_strikes)), key=lambda j: abs(all_strikes[j] - spot))
+    lo = max(0, i - n)
+    return all_strikes[lo:i + n + 1]

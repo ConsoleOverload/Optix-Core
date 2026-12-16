@@ -1,0 +1,185 @@
+"""Crypto & gold venues: Bybit (primary), Deribit (option fallback), Binance (spot fallback).
+
+Bybit v5 public market data gives live option chains for BTC, ETH and SOL with mark price,
+bid/ask, mark IV and Greeks, plus linear perps (incl. XAUTUSDT, a 1-troy-oz gold token).
+All option venues here expire at 08:00 UTC.
+"""
+import datetime as dt
+from typing import Dict, Optional
+
+from .. import config
+from ..net import CACHE, UpstreamError, breaker, get_json
+
+BYBIT = "https://api.bybit.com/v5/market/"
+DERIBIT = "https://www.deribit.com/api/v2/public/"
+BINANCE = "https://api.binance.com/api/v3/"
+
+_bybit = breaker("bybit", threshold=2, cooldown=60)
+_deribit = breaker("deribit", threshold=2, cooldown=120)
+_binance = breaker("binance", threshold=1, cooldown=600)  # often geo-blocked: back off long
+
+
+def _f(x) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v
+
+
+def _bybit_get(path: str, params: dict) -> dict:
+    def go():
+        j = get_json(BYBIT + path, params=params, timeout=8)
+        if j.get("retCode") != 0:
+            raise UpstreamError(f"bybit {path}: {j.get('retMsg')}")
+        return j["result"]
+    return _bybit.call(go)
+
+
+def _parse_exp(s: str) -> dt.date:
+    return dt.datetime.strptime(s.upper(), "%d%b%y").date()
+
+
+# ---------- spot / perp ----------
+def perp_ticker(symbol: str, ttl: float) -> dict:
+    """{'mark','index','last'} for a Bybit linear perp."""
+    def fetch():
+        lst = _bybit_get("tickers", {"category": "linear", "symbol": symbol}).get("list") or []
+        if not lst:
+            raise UpstreamError(f"bybit: no ticker {symbol}")
+        t = lst[0]
+        return {"mark": _f(t.get("markPrice")), "index": _f(t.get("indexPrice")), "last": _f(t.get("lastPrice")),
+                "prev": _f(t.get("prevPrice24h"))}
+    val, _ = CACHE.get(("by_perp", symbol), ttl, fetch, stale_ttl=300)
+    return val
+
+
+def binance_spot(symbol: str, ttl: float) -> float:
+    if config.DISABLE_BINANCE:
+        raise UpstreamError("binance disabled")
+
+    def fetch():
+        j = _binance.call(lambda: get_json(BINANCE + "ticker/price", {"symbol": symbol}, timeout=4))
+        return float(j["price"])
+    val, _ = CACHE.get(("bn_spot", symbol), ttl, fetch, stale_ttl=300)
+    return val
+
+
+def twelvedata_xau(ttl: float) -> float:
+    if not config.TWELVE_DATA_KEY:
+        raise UpstreamError("no Twelve Data key")
+
+    def fetch():
+        j = get_json("https://api.twelvedata.com/price",
+                     {"symbol": "XAU/USD", "apikey": config.TWELVE_DATA_KEY}, timeout=6)
+        if "price" not in j:
+            raise UpstreamError(f"twelvedata: {j.get('message', 'no price')}")
+        return float(j["price"])
+    # free tier is 8 req/min: never refresh faster than every 10s
+    val, _ = CACHE.get(("td_xau",), max(ttl, 10), fetch, stale_ttl=600)
+    return val
+
+
+# ---------- options ----------
+def bybit_options(base: str, ttl: float) -> Dict[dt.date, Dict[float, Dict]]:
+    """{expiry_date: {strike: {'C': quote, 'P': quote}}} plus underlying under key 'underlying'."""
+    def fetch():
+        lst = _bybit_get("tickers", {"category": "option", "baseCoin": base}).get("list") or []
+        out: Dict = {}
+        und = None
+        for t in lst:
+            parts = t.get("symbol", "").split("-")
+            if len(parts) < 4:
+                continue
+            try:
+                exp = _parse_exp(parts[1])
+                k = float(parts[2])
+            except ValueError:
+                continue
+            cp = parts[3]
+            if cp not in ("C", "P"):
+                continue
+            und = und or _f(t.get("underlyingPrice")) or _f(t.get("indexPrice"))
+            iv = _f(t.get("markIv"))
+            out.setdefault(exp, {}).setdefault(k, {})[cp] = {
+                "mark": _f(t.get("markPrice")),
+                "bid": _f(t.get("bid1Price")) or None,
+                "ask": _f(t.get("ask1Price")) or None,
+                "ltp": _f(t.get("lastPrice")) or None,
+                "iv": iv * 100 if iv is not None else None,
+                "delta": _f(t.get("delta")), "gamma": _f(t.get("gamma")),
+                "theta": _f(t.get("theta")), "vega": _f(t.get("vega")),
+                "oi": _f(t.get("openInterest")), "volume": _f(t.get("volume24h")),
+                "fwd": _f(t.get("underlyingPrice")),
+            }
+        if not out:
+            raise UpstreamError(f"bybit: no options for {base}")
+        return {"chains": out, "underlying": und}
+    val, _ = CACHE.get(("by_opt", base), ttl, fetch, stale_ttl=120)
+    return val
+
+
+def deribit_options(base: str, ttl: float) -> Dict:
+    """Same shape as bybit_options. BTC/ETH are inverse (priced in coin) -> converted to USD."""
+    currency = base if base in ("BTC", "ETH") else "USDC"
+    prefix = f"{base}-" if currency != "USDC" else f"{base}_USDC-"
+
+    def fetch():
+        def go():
+            j = get_json(DERIBIT + "get_book_summary_by_currency",
+                         {"currency": currency, "kind": "option"}, timeout=12)
+            return j.get("result") or []
+        rows = _deribit.call(go)
+        out: Dict = {}
+        und = None
+        for r in rows:
+            name = r.get("instrument_name", "")
+            if not name.startswith(prefix):
+                continue
+            parts = name.split("-")
+            try:
+                exp = _parse_exp(parts[1])
+                k = float(parts[2])
+            except (ValueError, IndexError):
+                continue
+            cp = parts[3] if len(parts) > 3 else ""
+            if cp not in ("C", "P"):
+                continue
+            u = _f(r.get("underlying_price"))
+            und = und or _f(r.get("estimated_delivery_price")) or u
+            mult = (u or 0) if currency != "USDC" else 1.0
+            conv = (lambda v: v * mult if v is not None else None)
+            out.setdefault(exp, {}).setdefault(k, {})[cp] = {
+                "mark": conv(_f(r.get("mark_price"))),
+                "bid": conv(_f(r.get("bid_price"))),
+                "ask": conv(_f(r.get("ask_price"))),
+                "ltp": conv(_f(r.get("last"))),
+                "iv": _f(r.get("mark_iv")),
+                "oi": _f(r.get("open_interest")), "volume": _f(r.get("volume")),
+                "fwd": u,
+            }
+        if not out:
+            raise UpstreamError(f"deribit: no options for {base}")
+        return {"chains": out, "underlying": und}
+    val, _ = CACHE.get(("der_opt", base), ttl, fetch, stale_ttl=180)
+    return val
+
+
+# ---------- settlement ----------
+def index_price_at(symbol: str, ts_ms: int) -> Optional[float]:
+    """Bybit index price (1-minute kline close) for the minute ending at ts_ms."""
+    def go():
+        res = _bybit_get("index-price-kline", {"category": "linear", "symbol": symbol, "interval": "1",
+                                               "start": ts_ms - 5 * 60_000, "end": ts_ms})
+        return res.get("list") or []
+    rows = go()
+    best = None
+    for row in sorted(rows, key=lambda r: int(r[0])):
+        start = int(row[0])
+        if start + 60_000 <= ts_ms + 1:
+            best = float(row[4])
+    if best is None and rows:
+        best = float(sorted(rows, key=lambda r: int(r[0]))[0][1])  # open of the expiry minute
+    return best
+
+

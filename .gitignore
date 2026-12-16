@@ -7,3 +7,6 @@ venv/
 .DS_Store
 Thumbs.db
 *.log
+
+# local database
+data/
