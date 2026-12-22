@@ -10,6 +10,8 @@ The app's screens still use the working name **Paper Desk**. It paper-trades opt
 
 No API keys are needed.
 
+**New here?** The [complete manual (PDF)](docs/Paper-Desk-Manual.pdf) covers installation from an empty computer, a first trade, and every screen.
+
 ## Using it
 
 The app has four views, reached from the top bar (or the bottom bar on a phone):
