@@ -25,15 +25,36 @@ The app has four views, reached from the top bar (or the bottom bar on a phone):
   - SOL, BTC, ETH and gold also have a separate **Perpetual** tab, with 2x to 50x leverage.
   - The **INR desk** / **USD desk** button jumps to the other desk and returns to the instrument you last used there.
   - The optional **Chart** panel has a few symbols per instrument and a box for any TradingView symbol.
-  - Below the chain: unrealised, realised and net P&L, open positions with stop-loss/target fields, pending limit orders, and recent activity.
+  - Below the chain: unrealised, realised and net P&L, open positions with stop-loss/target fields, pending limit orders, alerts, and recent activity.
+  - **Stop-losses, targets, limit orders and alerts are checked on the server** every few seconds, so they work with the app closed, as long as the server is running. NSE and BSE ones wait for market hours.
+  - **Alerts** watch an instrument's price, its implied volatility, or the desk's open P&L.
 - **Portfolio:** balances, buying power, unrealised and realised P&L, recorded equity, positions with Greeks, and exposure by underlying.
 - **Analytics:**
+  - the **trade coach**: how much of your result came from price movement, time, volatility, the bid-ask gap and charges, and which habits are costing you
   - closed-trade performance (cumulative P&L and drawdown, per-trade results, by instrument, by exit type)
   - mark-to-market equity
   - scenario analysis that reprices your open positions for price and volatility moves
-- **Journal:** every closed, stopped, targeted or expiry-settled trade. You can search, filter, sort, add notes, and export the filtered rows to Excel.
+- **Journal:** every closed, stopped, targeted or expiry-settled trade. **Review** explains one trade in plain words. You can search, filter, sort, add notes, and export the filtered rows to Excel.
 
 INR (NSE/BSE) and USD (crypto and gold) are separate desks with separate cash. They are never converted or added together.
+
+## Trading charges
+
+New orders include brokerage, STT, exchange and SEBI charges, stamp duty and GST on the INR desk, and exchange fees on the USD desk. They are taken from cash and included in every P&L figure.
+
+- **Rates.** Typical retail rates, checked in December 2026: [Zerodha](https://zerodha.com/charges) for India and [Bybit](https://www.bybit.com/en/help-center/article/Bybit-Option-Fees-Explained) for crypto. Gold uses the crypto rates, because no exchange lists these options. Edit `app/costs.py` when rates change.
+- **Fills.** You buy at the ask and sell at the bid, when closing too. An option nobody is quoting fills 0.5% worse than its mark.
+- **Switching them off.** Use **Trading charges** in the account menu, separately for each desk.
+
+## On a phone
+
+The layout adapts to phones and tablets, and can be added to the home screen. A phone can't open `localhost` on your computer. To use it over your own Wi-Fi, start the server like this and open `http://<your computer's IP address>:8000` on the phone:
+
+```powershell
+py -m uvicorn server:app --host 0.0.0.0 --port 8000
+```
+
+Anyone on the same network can then reach the sign-in page, and the connection is not encrypted, so do this only on a network you trust. Windows may ask you to allow Python through the firewall.
 
 ## Data you can trust
 
@@ -42,7 +63,7 @@ INR (NSE/BSE) and USD (crypto and gold) are separate desks with separate cash. T
   - **Closed:** exchange data from the last session, while the market is shut
   - **Model:** Black-Scholes prices on a live spot
   - **Stale:** the feed is not refreshing, so the last good data is shown
-- **Polled, not streamed.** Prices are polled every 4 s, with up to 8 s of server cache, not streamed tick by tick.
+- **Polled, not streamed.** Prices are polled every 4 s, with a server cache of about 8 s (longer while NSE is closed), not streamed tick by tick.
 - **No invented quotes.** Bid, ask and last are shown only when an exchange quoted them.
 - **Open interest is never estimated.** Chains priced by the model (SENSEX without Groww, and gold) have none, and the OI view says so.
 - **Model values are marked.** In a live chain, any mark, IV or Greek that comes from the model instead of the exchange is shown in italics. The footer says how marks, IV and Greeks were produced.
@@ -92,6 +113,7 @@ The second command needs Node 20 or newer, which the app itself does not use. Th
 - The chain fallbacks used when NSE or the crypto venues are down
 - Labelling of model values, and that no quote is ever invented
 - The security rules above, including hostile and malformed input
+- Charges, server-side stops, limit orders and alerts, syncing, and the coach's arithmetic
 - Open interest totals and max pain, probability of profit against Black-Scholes, and the what-if values
 - Frontend: escaping, export safety, saving (overlaps, failures, conflicts), polling and spread margin
 
@@ -109,6 +131,7 @@ All variables are optional; see `.env.example`. Copy it to `.env` to use it.
 | `COOKIE_SECURE` | 0 | Set to 1 when serving over HTTPS |
 | `CHAIN_TTL` / `SPOT_TTL` | 8 / 5 | Server cache, in seconds |
 | `SETTLE_LOOP_SECONDS` | 30 | How often the background expiry settlement runs |
+| `ORDER_LOOP_SECONDS` | 4 | How often stops, targets, limit orders and alerts are checked |
 | `DISABLE_NSE` / `DISABLE_BINANCE` | 0 | Skip an upstream that is blocked on your network |
 | `EXTRA_NSE_HOLIDAYS` | empty | Extra holidays (YYYY-MM-DD) for the offline expiry calendar |
 
@@ -154,6 +177,9 @@ app/security.py         cross-site and size checks, security headers, rate limit
 app/config.py           env / .env settings
 app/instruments.py      indices, global assets, Nifty 50 (single source of truth for the picker)
 app/market.py           unified chain/spot service, live-then-model fallback, settlement prices
+app/engine.py           stop-losses, targets, limit orders and alerts, checked on the server
+app/costs.py            brokerage, taxes and exchange fees
+app/assets.py           versioned static files that browsers can cache for good
 app/bs.py               Black-Scholes, Greeks, smile, implied vol
 app/expiry.py           NSE/BSE/global expiry calendars and exact cutoff timestamps
 app/providers/          yahoo.py, nse.py (cookie session), crypto.py (Bybit / Deribit / Delta / Binance), groww.py (optional)
@@ -171,8 +197,9 @@ static/js/              native ES modules, no build step:
   market.js pricing.js  polling and feed status; marks, Greeks, margin, payoff maths
   persist.js trade.js   saving (with conflict handling) and settlement requests; order logic
   terminal.js chain.js oi.js ticket.js positions.js picker.js   the Terminal view
+  costs.js coach.js alerts.js   charges, the trade coach, the Alerts tab
   portfolio.js analytics.js journal.js charts.js          other views and the SVG charts
-tests/                  offline tests: test_core.py, test_hardening.py, frontend.test.mjs
+tests/                  offline tests: test_core.py, test_hardening.py, test_engine.py, frontend.test.mjs
 ```
 
 API endpoints:
@@ -180,22 +207,22 @@ API endpoints:
   - A chain response carries `feed` (`live`/`model`/`stale`), `data_time`, `session` and `methods`.
   - Each cell carries a `src` that says whether its mark, IV and Greeks came from the exchange or from the model.
 - **Accounts:** `POST /api/auth/{signup,login,guest,logout,upgrade}`, `GET /api/auth/me`
-- **Portfolio (login required):** `GET /api/portfolio`, `PUT /api/portfolio/{IN|GL}`, `POST /api/portfolio/settle`
+- **Portfolio (login required):** `GET /api/portfolio`, `PUT /api/portfolio/{IN|GL}`, `POST /api/portfolio/settle`, `GET /api/sync` (desks that changed on the server)
 
 Each account has two desks:
 - **INR desk:** NSE/BSE instruments
 - **USD desk:** crypto and gold
 
-The desk switches automatically with the instrument you pick. Market and limit order matching, stop-losses and targets run in the browser, and the result is saved to your account. Expiry settlement is always done by the server.
+The desk switches automatically with the instrument you pick. Market orders and manual exits run in the browser and are saved to your account. Stop-losses, targets, limit orders, alerts and expiry settlement are done by the server, never on stale prices or on model prices standing in for an exchange that is down.
 
 Every save carries the desk's revision number. If the desk changed in the meantime (another window, or an expiry settlement), the server refuses the save with `409 Conflict` instead of overwriting newer data. The app then loads the current state and tells you.
 
 ## Limitations
 
-- Paper fills use the quoted ask (buy) or bid (sell), or the mark price when no quote exists. Slippage, brokerage, taxes and funding fees are not modelled.
+- Charges are estimates. Order size against the available quantity, perpetual funding, income tax and physical settlement of stock options are not modelled.
 - Margin is an approximation of SPAN-style margin, not exchange-exact.
 - NSE may block automated access at times. When it does, NSE names fall back to model prices, which are clearly labelled.
-- Trading logic runs client-side, so this is a practice tool, not a tamper-proof competition platform.
+- Market orders are priced in the browser, so this is a practice tool, not a tamper-proof competition platform.
 - Market sessions are judged by the regular schedule (09:15–15:30 IST, Mon–Fri, fixed national holidays). Other exchange holidays are reflected in NSE's expiry list but not in the "market open" label.
 - The optional chart panel is TradingView's third-party widget. Its prices can differ from the desk's feed. TradingView does not allow NSE or Gift Nifty charts on other sites, so those open on tradingview.com; BSE charts show daily or longer candles only.
-- Stop-losses, targets and limit orders are checked only while the app is open in a browser tab.
+- Stops and alerts need the server to be running. Notifications appear only while the app is open in a tab, even in the background; otherwise you see what happened on your next visit.

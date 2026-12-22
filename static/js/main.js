@@ -2,9 +2,9 @@
 import { S, on, getPref, setPref, curDesk, emit } from './state.js';
 import { api, serverNow } from './api.js';
 import { deskMetrics, margin } from './pricing.js';
-import { pollActive, pollAux, pollingPaused, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
-import { flushSaves, retrySaves, hasUnsaved, isLeaving, saveOnUnload, announce, showUnseenNotices, recordEquity } from './persist.js';
-import { checkTriggers, resetDesk, setStartCapital } from './trade.js';
+import { pollActive, pollAux, prefetch, pollingPaused, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
+import { flushSaves, retrySaves, hasUnsaved, isLeaving, saveOnUnload, adopt, sync, showUnseenNotices, recordEquity } from './persist.js';
+import { resetDesk, setCosts, setStartCapital } from './trade.js';
 import { initPicker, setPickerLabel } from './picker.js';
 import { initTerminal, selectInstrument, renderTerminal, onChainData, tickTerminal, renderWorkspace, updateChart } from './terminal.js';
 import { updateTicket } from './ticket.js';
@@ -127,6 +127,9 @@ function renderAccount() {
     <div class="menu-head"><b>${esc(u.display_name)}</b><span>${esc(u.username)}${u.is_guest ? ' · <span class="badge brass">Demo</span>' : ''}</span></div>
     ${u.is_guest ? `<button type="button" role="menuitem" data-act="upgrade">${icon('save')}Save demo as an account…</button>` : ''}
     <button type="button" role="menuitem" data-act="capital">${icon('wallet')}Starting capital…</button>
+    <button type="button" role="menuitem" data-act="theme" class="phone-only">${icon('moon')}Switch light or dark</button>
+    <button type="button" role="menuitem" data-act="sound" class="phone-only">${icon('sound')}Sound on or off</button>
+    <button type="button" role="menuitem" data-act="costs">${icon('sliders')}Trading charges…</button>
     <button type="button" role="menuitem" data-act="reset" class="danger">${icon('reset')}Reset a desk…</button>
     <div class="sep" role="separator"></div>
     <button type="button" role="menuitem" data-act="logout">${icon('logout')}Sign out</button>`;
@@ -143,6 +146,9 @@ async function accountAction(act) {
     try { await api('POST', '/api/auth/logout'); } finally { location.href = '/login'; }
   } else if (act === 'upgrade') upgradeFlow();
   else if (act === 'capital') capitalFlow();
+  else if (act === 'costs') costsFlow();
+  else if (act === 'theme') toggleTheme();
+  else if (act === 'sound') { setSound(!soundEnabled()); renderSound(); toast(soundEnabled() ? 'Sounds are on.' : 'Sounds are off.', { kind: 'info', timeout: 2500 }); }
   else if (act === 'reset') resetFlow();
 }
 
@@ -196,11 +202,29 @@ function capitalFlow() {
   });
 }
 
+function costsFlow() {
+  const { IN, GL, slippage_unquoted: slip } = S.costs, p = (v, dp = 4) => `${+(v * 100).toFixed(dp)}%`;
+  dialog({
+    title: 'Trading charges', wide: true,
+    body: `<p>Charges make your results closer to real trading. They are taken from cash on every order and included in P&amp;L. Changing this affects new orders only.</p>
+      <div class="cost-opts">${['IN', 'GL'].map(d => `<label class="check"><input type="checkbox" name="${d}" ${S.pf[d].costs !== false ? 'checked' : ''}> Include charges on the ${DESKS[d].name}</label>`).join('')}</div>
+      <h3 class="eyebrow mt">INR desk</h3>
+      <dl class="kv"><dt>Brokerage</dt><dd>₹${IN.brokerage} per order, also at expiry</dd><dt>STT</dt><dd>${p(IN.stt_sell)} of premium when selling; ${p(IN.stt_exercise)} of intrinsic value at expiry</dd>
+        <dt>Exchange</dt><dd>NSE ${p(IN.exchange.NSE, 5)}, BSE ${p(IN.exchange.BSE, 5)} of premium</dd><dt>Stamp duty</dt><dd>${p(IN.stamp_buy)} of premium when buying</dd><dt>SEBI fee</dt><dd>₹10 per crore of premium</dd><dt>GST</dt><dd>${p(IN.gst)} of brokerage, exchange and SEBI charges</dd></dl>
+      <h3 class="eyebrow mt">USD desk</h3>
+      <dl class="kv"><dt>Options</dt><dd>${p(GL.option_taker)} of the index price (limit orders ${p(GL.option_maker)}), at most ${p(GL.option_cap)} of the option's price</dd>
+        <dt>Settlement</dt><dd>${p(GL.delivery.BTC)} for BTC and ETH, ${p(GL.delivery_other)} for others, if in the money; none on daily options</dd><dt>Perpetuals</dt><dd>${p(GL.perp_taker)} of value (limit orders ${p(GL.perp_maker)})</dd></dl>
+      <p class="faint mt-s">Typical retail rates: Zerodha for India, Bybit for crypto (also applied to gold), checked December 2026. Options nobody is quoting also fill ${p(slip)} worse than the model price.</p>`,
+    confirm: 'Save', returnFocus: $('#acctBtn'),
+    onSubmit: async fd => { for (const d of ['IN', 'GL']) if ((S.pf[d].costs !== false) !== fd.has(d)) setCosts(d, fd.has(d)); },
+  });
+}
+
 function resetFlow() {
   const dk0 = curDesk();
   dialog({
     title: 'Reset a desk',
-    body: `<p>Resetting closes nothing at market: it <b>deletes</b> the desk's open positions and pending orders, sets cash back to the starting capital, zeroes realised P&amp;L and clears equity history. The journal is kept.</p>
+    body: `<p>Resetting closes nothing at market: it <b>deletes</b> the desk's open positions, pending orders and alerts, sets cash back to the starting capital, zeroes realised P&amp;L and clears equity history. The journal is kept.</p>
       ${deskRadios('desk', dk0)}<p class="faint mt-s">This can't be undone.</p>`,
     confirm: 'Reset desk', tone: 'danger-solid', focus: 'cancel', returnFocus: $('#acctBtn'),
     onSubmit: async fd => {
@@ -216,6 +240,7 @@ async function boot() {
   applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
   renderSound();
   let me, ins, pf;
+  prefetch(getPref('und') || 'NIFTY');
   try {
     [me, ins, pf] = await Promise.all([api('GET', '/api/auth/me'), api('GET', '/api/instruments'), api('GET', '/api/portfolio')]);
   } catch (e) {
@@ -227,9 +252,10 @@ async function boot() {
   }
   S.user = me.user;
   S.instruments = ins.instruments;
+  S.costs = ins.costs;
   ins.instruments.forEach(i => { S.inst[i.sym] = i; });
-  S.pf.IN = pf.portfolios.IN;
-  S.pf.GL = pf.portfolios.GL;
+  adopt('IN', pf.portfolios.IN);
+  adopt('GL', pf.portfolios.GL);
   const saved = getPref('und');
   S.und = S.inst[saved] ? saved : 'NIFTY';
   S.viewDesk = curDesk();
@@ -245,14 +271,20 @@ async function boot() {
   initTerminal();
   setPickerLabel();
   renderTerminal();
-  announce(pf.events || []);
   showUnseenNotices();
+  if (getPref('costsNote') !== '1') {
+    setPref('costsNote', '1');
+    if (['IN', 'GL'].some(d => S.pf[d].journal.length || S.pf[d].pos.length)) {
+      toast('New orders now include brokerage, taxes and exchange charges, as in real trading. You can see the rates or switch them off.', { kind: 'info', timeout: 15000, action: { label: 'See charges', fn: costsFlow } });
+    }
+  }
 
   on('chain', d => {
     if (d.sym === S.und) onChainData();
     updateFeedPill();
     if (S.view === 'portfolio') updatePortfolio();
   });
+  on('chain-same', () => { updateFeedPill(); if (S.basket.length) updateTicket(); });
   on('chain-error', () => { renderNotices(); renderChain(); updateFeedPill(); });
   on('aux', () => { updateTicket(); if (S.view === 'portfolio') updatePortfolio(); });
   on('portfolio', () => {
@@ -274,11 +306,13 @@ async function boot() {
   pollAux();
   setInterval(() => { if (!pollingPaused()) pollActive(); }, POLL_ACTIVE_MS);
   setInterval(() => { if (!pollingPaused()) pollAux(); }, POLL_AUX_MS);
+  let beat = 0;
+  setInterval(() => { if (!document.hidden || ++beat % 4 === 0) sync(); }, 4000);   // every 16 s in the background, for notifications
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) { pollActive(); pollAux(); } else if (!isLeaving()) flushSaves();
+    if (!document.hidden) { sync(); pollActive(); pollAux(); } else if (!isLeaving()) flushSaves();
   });
   setInterval(() => {
-    checkTriggers();
+    if (document.hidden) return;
     tickTerminal();
     updateFeedPill();
     updateWallet();

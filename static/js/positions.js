@@ -20,7 +20,7 @@ export function sortPositions(list, sort) {
   const dir = sort.dir === 'asc' ? 1 : -1;
   const val = p => {
     if (sort.key === 'contract') return contract(p) + (p.exp || '');
-    if (sort.key === 'pl') { const i = priceInfo(p.u, p.K, p.c, p.exp, p.expTs); return i ? (i.v - p.e) * p.q : 0; }
+    if (sort.key === 'pl') { const i = priceInfo(p.u, p.K, p.c, p.exp, p.expTs); return i ? (i.v - p.e) * p.q - (p.fee || 0) : 0; }
     if (sort.key === 'expiry') return p.expTs || Infinity;
     return 0;
   };
@@ -39,25 +39,25 @@ export function positionsTable(list, dk, { full = false, sort = null, emptyHtml 
     const long = p.q > 0, id = esc(p.id);
     const lots = p.c === 'F' ? '' : `<span class="sub-line">${qty(Math.abs(p.q) / lotOf(p.u), dk)} lot${Math.abs(p.q) / lotOf(p.u) === 1 ? '' : 's'}</span>`;
     return `<tr data-pid="${id}">
-      <td class="l"><div class="contract"><b>${esc(contract(p))}</b>${expPill(p)}</div></td>
-      <td class="c"><span class="tag-side ${long ? 'buy' : 'sell'}">${long ? 'BUY' : 'SELL'}</span></td>
-      <td>${qty(p.q, dk)}${lots}</td>
-      <td>${px(p.e, dk)}</td>
-      <td data-cell="mark">—</td>
-      <td data-cell="pl">—</td>
-      ${full ? '<td data-cell="value">—</td><td data-cell="delta">—</td><td data-cell="theta">—</td><td data-cell="left">—</td>' : `
-      <td class="c"><label class="sr-only" for="sl-${id}">Stop-loss for ${esc(contract(p))}</label>
+      <td class="l title"><div class="contract"><b>${esc(contract(p))}</b>${expPill(p)}</div></td>
+      <td class="c" data-l="Side"><span class="tag-side ${long ? 'buy' : 'sell'}">${long ? 'BUY' : 'SELL'}</span></td>
+      <td data-l="Qty">${qty(p.q, dk)}${lots}</td>
+      <td data-l="Avg price">${px(p.e, dk)}</td>
+      <td data-l="Mark" data-cell="mark">—</td>
+      <td data-l="P&amp;L" data-cell="pl">—</td>
+      ${full ? '<td data-l="Value" data-cell="value">—</td><td data-l="Δ units" data-cell="delta">—</td><td data-l="Θ /day" data-cell="theta">—</td><td data-l="Expires in" data-cell="left">—</td>' : `
+      <td class="c" data-l="Stop-loss"><label class="sr-only" for="sl-${id}">Stop-loss for ${esc(contract(p))}</label>
         <input class="input sm num" id="sl-${id}" type="number" step="any" min="0" inputmode="decimal" data-level="sl" data-pid="${id}" data-focus="sl-${id}" value="${esc(p.sl)}" placeholder="${long ? 'below' : 'above'}"></td>
-      <td class="c"><label class="sr-only" for="tp-${id}">Target for ${esc(contract(p))}</label>
+      <td class="c" data-l="Target"><label class="sr-only" for="tp-${id}">Target for ${esc(contract(p))}</label>
         <input class="input sm num" id="tp-${id}" type="number" step="any" min="0" inputmode="decimal" data-level="tp" data-pid="${id}" data-focus="tp-${id}" value="${esc(p.tp)}" placeholder="${long ? 'above' : 'below'}"></td>`}
-      <td><button type="button" class="btn btn-secondary btn-sm" data-exit="${id}" aria-label="Exit ${esc(contract(p))}">Exit</button></td>
+      <td class="act"><button type="button" class="btn btn-secondary btn-sm" data-exit="${id}" aria-label="Exit ${esc(contract(p))}">Exit</button></td>
     </tr>`;
   }).join('');
-  return `<table class="tbl"><thead><tr>
+  return `<table class="tbl cards"><thead><tr>
       ${sortTh('contract', 'Contract', sort, 'l')}<th class="c" scope="col">Side</th><th scope="col">Qty</th><th scope="col">Avg price</th>
-      <th scope="col" title="Current mark used for P&amp;L">Mark</th>${sortTh('pl', 'P&amp;L', sort)}
+      <th scope="col" title="Current mark used for P&amp;L">Mark</th>${sortTh('pl', '<span title="After the charges paid to open">P&amp;L</span>', sort)}
       ${full ? '<th scope="col" title="Market value of the position (options) or unrealised P&amp;L (perps)">Value</th><th scope="col" title="Position delta in units of the underlying">Δ units</th><th scope="col" title="Time decay of the position per calendar day">Θ /day</th>' + sortTh('expiry', 'Expires in', sort)
-        : '<th class="c" scope="col" title="Closes the position automatically when the mark crosses this price">Stop-loss</th><th class="c" scope="col" title="Closes the position automatically when the mark reaches this price">Target</th>'}
+        : '<th class="c" scope="col" title="The server closes the position when the mark crosses this price, even with the app closed">Stop-loss</th><th class="c" scope="col" title="The server closes the position when the mark reaches this price, even with the app closed">Target</th>'}
       <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
@@ -76,7 +76,7 @@ export function updatePositionCells(container, dk) {
     if (!info) { mk.textContent = 'loading…'; pl.textContent = ''; return; }
     const note = SRC_NOTE[info.src];
     mk.innerHTML = `<span class="${note ? 'model-val' : ''}" ${note ? `title="${note}"` : ''}>${px(info.v, dk)}</span>`;
-    const v = (info.v - p.e) * p.q, r = p.e > 0 ? (info.v - p.e) / p.e * 100 * Math.sign(p.q) : 0;
+    const v = (info.v - p.e) * p.q - (p.fee || 0), r = p.e > 0 ? v / Math.abs(p.e * p.q) * 100 : 0;
     pl.className = tone(v);
     pl.innerHTML = `${money(v, dk, { sign: true })}<span class="sub-line">${pct(r, 1)}</span>`;
     const val = cell('value');
@@ -93,13 +93,13 @@ export function updatePositionCells(container, dk) {
 
 export function ordersTable(list, dk, { emptyHtml = '' } = {}) {
   if (!list.length) return emptyHtml;
-  return `<table class="tbl"><thead><tr><th class="l" scope="col">Placed</th><th class="l" scope="col">Contract</th><th class="c" scope="col">Side</th>
+  return `<table class="tbl cards"><thead><tr><th class="l" scope="col">Placed</th><th class="l" scope="col">Contract</th><th class="c" scope="col">Side</th>
     <th scope="col">Qty</th><th scope="col">Limit</th><th scope="col">Mark</th><th scope="col" title="How far the mark is from your limit price">Distance</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>
-    ${list.map(o => `<tr data-oid="${esc(o.id)}"><td class="l">${esc(localDateTime(o.t))}</td>
-      <td class="l"><div class="contract"><b>${esc(contract(o))}</b>${expPill(o)}</div></td>
-      <td class="c"><span class="tag-side ${o.q > 0 ? 'buy' : 'sell'}">${o.q > 0 ? 'BUY' : 'SELL'}</span></td>
-      <td>${qty(o.q, dk)}</td><td>${px(o.targetPx, dk)}</td><td data-cell="mark">—</td><td data-cell="dist">—</td>
-      <td><button type="button" class="btn btn-quiet btn-sm" data-cancel="${esc(o.id)}" aria-label="Cancel limit order for ${esc(contract(o))}">Cancel</button></td></tr>`).join('')}
+    ${list.map(o => `<tr data-oid="${esc(o.id)}"><td class="l" data-l="Placed">${esc(localDateTime(o.t))}</td>
+      <td class="l title"><div class="contract"><b>${esc(contract(o))}</b>${expPill(o)}</div></td>
+      <td class="c" data-l="Side"><span class="tag-side ${o.q > 0 ? 'buy' : 'sell'}">${o.q > 0 ? 'BUY' : 'SELL'}</span></td>
+      <td data-l="Qty">${qty(o.q, dk)}</td><td data-l="Limit">${px(o.targetPx, dk)}</td><td data-l="Mark" data-cell="mark">—</td><td data-l="Distance" data-cell="dist">—</td>
+      <td class="act"><button type="button" class="btn btn-quiet btn-sm" data-cancel="${esc(o.id)}" aria-label="Cancel limit order for ${esc(contract(o))}">Cancel</button></td></tr>`).join('')}
     </tbody></table>`;
 }
 

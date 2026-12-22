@@ -4,10 +4,13 @@ import { S, emit, getPref, setPref } from './state.js';
 import { api, serverNow } from './api.js';
 import { deskMetrics } from './pricing.js';
 import { toast, sound } from './ui.js';
+import { openReview } from './coach.js';
+import { notifyAway } from './alerts.js';
 
 const DESK_IDS = ['IN', 'GL'];
 const timers = {}, pending = {}, retryTimer = {}, running = {}, errors = {};
 let leaving = false;
+const HISTORY = ['journal', 'equity'], stored = { IN: {}, GL: {} };
 
 function status() {
   const error = DESK_IDS.map(d => errors[d]).find(Boolean) || null;
@@ -16,9 +19,21 @@ function status() {
 }
 
 /** Use the server's copy of a desk. Ids handed out here since then (legs in the ticket) stay reserved. */
-function adopt(dk, state) {
-  const uid = (S.pf[dk] && S.pf[dk].uid) || 0;
-  S.pf[dk] = { ...state, uid: Math.max(uid, state.uid || 0) };
+export function adopt(dk, state) {
+  const cur = S.pf[dk] || {};
+  const full = { ...state };
+  for (const k of HISTORY) {
+    if (full[k]) stored[dk][k] = JSON.stringify(full[k]);      // what the server now holds
+    else full[k] = cur[k] || [];                                // left out: unchanged
+  }
+  S.pf[dk] = { ...full, uid: Math.max(cur.uid || 0, state.uid || 0) };
+}
+
+/** A desk as sent to the server: the journal and equity history go along only when they changed. */
+function payload(dk) {
+  const body = { ...S.pf[dk] };
+  for (const k of HISTORY) if (stored[dk][k] && JSON.stringify(body[k]) === stored[dk][k]) delete body[k];
+  return body;
 }
 
 /** Queue a save of one desk (debounced). */
@@ -46,22 +61,26 @@ function doSave(dk) {
 
 async function sendDesk(dk) {
   try {
-    const d = await api('PUT', '/api/portfolio/' + dk, S.pf[dk]);
+    const d = await api('PUT', '/api/portfolio/' + dk, payload(dk));
     errors[dk] = null;
     const settled = !!(d.events && d.events.length);
     if (!pending[dk]) adopt(dk, d.state);               // exactly what was stored
-    else if (!settled) S.pf[dk].rev = d.state.rev;      // edited meanwhile: keep the edit, stay in step
+    else if (!settled) {                                // edited meanwhile: keep the edit, stay in step
+      S.pf[dk].rev = d.state.rev;
+      for (const k of HISTORY) if (d.state[k]) stored[dk][k] = JSON.stringify(d.state[k]);
+    }
     // edited while the server settled an expiry: the queued save is refused (409) and explained below
-    if (settled) { announce(d.events); emit('portfolio', { desk: dk }); }
+    if (settled) { tellNew(); emit('portfolio', { desk: dk }); }
   } catch (e) {
     if (e.status === 409 && e.data && e.data.state) {
-      // the desk changed elsewhere (another window, or an expiry settlement): adopt the
-      // server's version rather than overwrite it, and say so
+      // the desk changed elsewhere (another window, or a stop, order or expiry handled by the server):
+      // adopt the server's version rather than overwrite it, and say so
       pending[dk] = false;
       clearTimeout(timers[dk]);
       adopt(dk, e.data.state);
       errors[dk] = null;
-      toast('This desk was updated in another window or by an expiry settlement, so your latest change was not saved. The current state has been loaded; please check it and repeat the change if needed.', { kind: 'warn', timeout: 14000 });
+      toast('This desk changed on the server just before your last change (a stop, an order, an expiry or another window), so that change was not saved. The current state has been loaded; check it and repeat the change if you still need it.', { kind: 'warn', timeout: 14000 });
+      tellNew();
       emit('portfolio', { desk: dk });
     } else {
       pending[dk] = true;
@@ -94,7 +113,7 @@ export function saveOnUnload() {
     if (!pending[dk]) continue;
     fetch('/api/portfolio/' + dk, {
       method: 'PUT', keepalive: true, credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(S.pf[dk]),
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload(dk)),
     }).catch(() => {});
   }
 }
@@ -106,12 +125,26 @@ export function applyPortfolios(p) {
   emit('portfolio', {});
 }
 
-export function announce(events) {
-  for (const e of events) {
-    toast(e.text, { kind: e.kind === 'settled' ? 'warn' : 'info', timeout: 10000 });
-    if (e.pl != null) sound(e.pl > 0 ? 'gain' : 'loss');
-  }
-  if (events.length) markNoticesSeen();
+// ------------------------------------------------------------------ keeping in step with the server
+let syncing = false;
+/** Pick up what the server did on its own: stops, targets, limit fills, alerts, settlements. */
+export async function sync() {
+  if (syncing || leaving) return;
+  syncing = true;
+  try {
+    const d = await api('GET', `/api/sync?IN=${S.pf.IN.rev}&GL=${S.pf.GL.rev}`);
+    let changed = false;
+    for (const dk of DESK_IDS) {
+      const st = d.portfolios[dk];
+      // a desk with an edit on its way is left alone: the save itself reports any conflict
+      if (!st || pending[dk] || running[dk] || st.rev === S.pf[dk].rev) continue;
+      if (st.rev < S.pf[dk].rev) continue;      // a save finished while this reply was travelling
+      adopt(dk, st);
+      changed = true;
+    }
+    if (changed) { tellNew(); emit('portfolio', {}); }
+  } catch { /* the next sync tries again; lost connections are reported by the market feed */ }
+  finally { syncing = false; }
 }
 
 // ------------------------------------------------------------------ settlement (server decides)
@@ -125,7 +158,7 @@ export async function requestSettle(force = false) {
     if (hasUnsaved()) return;      // the server is unreachable: settle once saving works again
     const d = await api('POST', '/api/portfolio/settle');
     applyPortfolios(d.portfolios);
-    announce(d.events || []);
+    tellNew();
     if ((d.events || []).length) DESK_IDS.forEach(dk => recordEquity(dk, true));
   } catch (e) {
     toast('Could not check expired contracts: ' + e.message + ' It will retry automatically.', { kind: 'warn' });
@@ -133,17 +166,35 @@ export async function requestSettle(force = false) {
 }
 
 // ------------------------------------------------------------------ notices
-const noticeKey = () => 'paperdesk.seen.' + (S.user ? S.user.id : '');
-export function markNoticesSeen() { setPref(noticeKey(), String(serverNow())); }
-export function showUnseenNotices() {
-  const seen = +(getPref(noticeKey(), '0') || 0);
-  const fresh = DESK_IDS.flatMap(dk => ((S.pf[dk] && S.pf[dk].notices) || []).filter(n => n.ts > seen));
-  if (fresh.length) {
-    toast(`While you were away: ${fresh.length} contract event${fresh.length > 1 ? 's' : ''}. Details are in the journal.`,
-      { kind: 'warn', timeout: 12000 });
-    fresh.slice(-3).forEach(n => toast(n.text, { kind: 'warn', timeout: 12000 }));
+const noticeKey = dk => `paperdesk.seen.${S.user ? S.user.id : ''}.${dk}`;
+const TONE = { stop: 'warn', target: 'success', filled: 'success', alert: 'warn', settled: 'warn', rejected: 'warn', cancelled: 'info' };
+
+function unseen() {
+  const out = [];
+  for (const dk of DESK_IDS) {
+    const list = (S.pf[dk] && S.pf[dk].notices) || [], seen = +(getPref(noticeKey(dk)) || getPref(`paperdesk.seen.${S.user ? S.user.id : ''}`, '0') || 0);
+    out.push(...list.filter(n => n.ts > seen).map(n => ({ dk, n })));
+    if (list.length) setPref(noticeKey(dk), String(Math.max(seen, ...list.map(n => n.ts))));
   }
-  markNoticesSeen();
+  return out;
+}
+function show({ dk, n }, timeout = 12000) {
+  const j = n.ref != null && n.pl != null ? S.pf[dk].journal.findLast(x => x.id === n.ref) : null;
+  toast(n.text, { kind: TONE[n.kind] || 'info', timeout, action: j ? { label: 'Review', fn: () => openReview(dk, j) } : null });
+}
+/** Announce server events that have not been shown yet. */
+export function tellNew() {
+  for (const x of unseen()) {
+    show(x);
+    notifyAway(x.n.text);
+    sound(x.n.pl != null ? (x.n.pl > 0 ? 'gain' : 'loss') : x.n.kind === 'cancelled' || x.n.kind === 'rejected' ? 'cancel' : 'order');
+  }
+}
+export function showUnseenNotices() {
+  const fresh = unseen();
+  if (!fresh.length) return;
+  if (fresh.length > 3) toast(`While you were away: ${fresh.length} events. The latest are shown here; the rest are under Activity.`, { kind: 'warn', timeout: 12000 });
+  fresh.slice(-3).forEach(x => show(x));
 }
 
 // ------------------------------------------------------------------ equity snapshots
@@ -196,7 +247,7 @@ export async function importLegacy() {
     };
     const r = await api('PUT', '/api/portfolio/' + dk, next);
     adopt(dk, r.state);
-    announce(r.events || []);
+    tellNew();
   }
   setPref('legacy', '1');
   emit('portfolio', {});

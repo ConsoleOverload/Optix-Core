@@ -8,7 +8,7 @@ from collections import OrderedDict, deque
 from typing import Optional
 from urllib.parse import urlsplit
 
-from . import config
+from . import assets, config
 
 WRITES = ("POST", "PUT", "PATCH", "DELETE")
 
@@ -41,7 +41,9 @@ def security_headers(path: str) -> list:
         h.append(("Strict-Transport-Security", "max-age=31536000"))
     if path.startswith("/api/"):
         h.append(("Cache-Control", "no-store"))
-    elif path.startswith("/static/"):
+    elif assets.immutable(path):
+        h.append(("Cache-Control", "public, max-age=31536000, immutable"))
+    elif path.startswith(("/static/", "/s/")):
         h.append(("Cache-Control", "no-cache"))  # revalidate (ETag) so edits show up at once
     return [(k.encode("latin-1"), v.encode("latin-1")) for k, v in h]
 

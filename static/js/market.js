@@ -14,21 +14,44 @@ function store(d) {
   S.spotTime[u] = d.spot_time;
   if (d.perp != null) { S.perp[u] = d.perp; S.perpVenue[u] = d.perp_venue; }
   S.expiries[u] = d.expiries;
+  d.fresh = true;
   S.chains[chainKey(u, d.expiry)] = d;
+}
+
+/** Strikes held, on order or being built: always asked for, however far they are from spot. */
+function strikesHeld(u, exp) {
+  const out = new Set(), add = x => { if (x.u === u && x.c !== 'F' && (!exp || x.exp === exp)) out.add(x.K); };
+  for (const s of Object.values(S.pf)) if (s) { s.pos.forEach(add); s.pendingOrders.forEach(add); }
+  S.basket.forEach(add);
+  return [...out].slice(0, 60);
 }
 
 export async function fetchChain(u, exp, nSide = 20) {
   const qs = new URLSearchParams({ sym: u, strikes: String(nSide) });
   if (exp) qs.set('expiry', exp);
+  const held = strikesHeld(u, exp);
+  if (held.length) qs.set('ks', held.join(','));
+  const cur = exp && S.chains[chainKey(u, exp)];
+  if (cur && cur.v) qs.set('have', cur.v);
   const d = await api('GET', '/api/chain?' + qs);
+  if (d.same && cur) {              // nothing has moved since: keep what we have
+    cur.server_time = d.server_time;
+    cur.fresh = false;
+    return cur;
+  }
   store(d);
   return d;
 }
 
-/** Nothing held or resting, and nobody is looking: polling can rest. With open positions or orders it
- *  must go on in the background, because stops, targets and limit orders are checked in this page. */
-export const pollingPaused = () => document.hidden &&
-  ['IN', 'GL'].every(dk => !S.pf[dk] || (!S.pf[dk].pos.length && !S.pf[dk].pendingOrders.length));
+let early = null;
+/** Ask for the first chain while the account is still loading, so it is there when the page is drawn. */
+export function prefetch(u) {
+  early = { u, p: fetchChain(u) };
+  early.p.catch(() => {});
+}
+
+/** Prices rest while nobody is looking: stops, orders and alerts are watched by the server. */
+export const pollingPaused = () => document.hidden;
 
 let seq = 0, activeKey = null;
 /** Poll the selected instrument's selected expiry. A slow reply is waited for, not asked for twice. */
@@ -38,15 +61,18 @@ export async function pollActive() {
   const mine = ++seq;
   activeKey = want;
   try {
-    const d = await fetchChain(u, requested, 20);
+    const first = early && early.u === u && !requested ? early.p : null;
+    early = null;
+    const d = await (first || fetchChain(u, requested, 20));
     if (mine !== seq || u !== S.und) return;
+    const recovered = !!S.chainErr[u];
     S.chainErr[u] = null;
     S.lastOk[u] = serverNow();
     if (d.rolled_from && requested === d.rolled_from) {
       S.rollNotice = { u, from: d.rolled_from, to: d.expiry, toLabel: d.expiry_label, desk: d.desk };
     }
     S.active[u] = d.expiry;
-    emit('chain', d);
+    emit(d.fresh || recovered ? 'chain' : 'chain-same', d);
   } catch (e) {
     if (u !== S.und) return;
     S.chainErr[u] = { msg: e.message, at: serverNow() };

@@ -5,6 +5,7 @@ import { serverNow } from './api.js';
 import { analyzePayoff, bs, intr, quote, atmIv, priceInfo, RATE, YEAR_MS } from './pricing.js';
 import { lineChart, columnChart, barChart, payoffChart } from './charts.js';
 import { classify, KIND_NAMES } from './journal.js';
+import { renderCoach } from './coach.js';
 import { $, esc, money, px, pct, tone, duration, DESKS, contract, localDate } from './util.js';
 
 let range = 'All';
@@ -33,6 +34,10 @@ export function renderAnalytics() {
       <div class="panel-head"><h2 id="anClosedH">Closed-trade performance <span class="sub" id="anRangeLbl"></span></h2></div>
       <div class="panel-body" id="anClosed"></div>
     </section>
+    <section class="panel section-gap" aria-labelledby="anCoH">
+      <div class="panel-head"><h2 id="anCoH">Trade coach</h2></div>
+      <div class="panel-body" id="anCoach"></div>
+    </section>
     <section class="panel section-gap" aria-labelledby="anEqH">
       <div class="panel-head"><h2 id="anEqH">Mark-to-market equity</h2></div>
       <div class="panel-body" id="anEquity"></div>
@@ -57,6 +62,7 @@ function renderClosed() {
   const dk = S.viewDesk, from = rangeStart(range), box = $('#anClosed');
   const all = S.pf[dk].journal.slice().sort((a, b) => a.t1 - b.t1);
   const j = all.filter(x => x.t1 >= from);
+  renderCoach($('#anCoach'), j, dk);
   $('#anRangeLbl').textContent = range === 'All' ? 'all time' : range === 'YTD' ? 'year to date' : `last ${range.replace('W', ' week').replace('M', ' month').replace('3 month', '3 months')}`;
   if (!j.length) {
     box.innerHTML = `<div class="empty"><h3>${all.length ? 'No closed trades in this range' : 'No closed trades yet'}</h3>
@@ -90,6 +96,7 @@ function renderClosed() {
       ${k('Reward to risk', wins.length && losses.length ? ((gp / wins.length) / (gl / losses.length)).toFixed(2) : wins.length ? '∞' : '—', 'Average win ÷ average loss')}
       ${k('Best / worst', `<span class="pos">${money(best.pl, dk, { sign: true })}</span> / <span class="neg">${money(worst.pl, dk, { sign: true })}</span>`, `${esc(contract(best))} / ${esc(contract(worst))}`)}
       ${k('Max drawdown', money(-mdd, dk), 'Largest fall in cumulative realised P&amp;L', mdd > 0 ? 'neg' : '')}
+      ${k('Charges', money(j.reduce((a, x) => a + (x.fee || 0), 0), dk), 'Already taken off every figure here')}
       ${k('Average holding time', held.length ? duration(held.reduce((a, b) => a + b, 0) / held.length) : '—')}
     </dl>
     <div class="grid-2 section-gap">
@@ -188,7 +195,7 @@ function renderScenarios() {
     ${legs.some(l => l.c !== 'F') ? `<div class="section-gap"><h3 class="eyebrow">Combined payoff against entry prices</h3>
       <div class="chart-box" id="anPay"></div><div class="chart-readout" id="anPayRead"></div></div>` : ''}`;
   if (legs.some(l => l.c !== 'F')) {
-    const a = analyzePayoff(legs.map(l => ({ c: l.c, K: l.K, q: l.q, e: l.e, expTs: l.expTs, iv: l.iv })), S0, dk);
+    const a = analyzePayoff(legs.map(l => ({ c: l.c, K: l.K, q: l.q, e: l.e, expTs: l.expTs, iv: l.iv })), S0, dk, ps.reduce((t, p) => t + (p.fee || 0), 0));
     payoffChart($('#anPay'), a, {
       spot: S0, fmtX: x => px(x, dk), fmtY: (v, full) => money(v, dk, { sign: !!full }), readout: $('#anPayRead'), height: 220,
       ariaLabel: `Combined payoff of open ${u} positions.`,

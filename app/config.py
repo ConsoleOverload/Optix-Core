@@ -67,3 +67,4 @@ DISABLE_BINANCE = env_bool("DISABLE_BINANCE", False)
 EXTRA_NSE_HOLIDAYS = [d.strip() for d in os.getenv("EXTRA_NSE_HOLIDAYS", "").split(",") if d.strip()]
 
 SETTLE_LOOP_SECONDS = float(os.getenv("SETTLE_LOOP_SECONDS", "30"))
+ORDER_LOOP_SECONDS = float(os.getenv("ORDER_LOOP_SECONDS", "4"))   # stops, targets, limit orders, alerts

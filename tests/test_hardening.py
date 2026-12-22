@@ -37,7 +37,7 @@ def call(method, path, headers=None, body=b"", ip="127.0.0.1", chunks=None, quer
     async def receive():
         if parts:
             return {"type": "http.request", "body": parts.pop(0), "more_body": bool(parts)}
-        return {"type": "http.disconnect"}
+        await asyncio.Event().wait()      # a real client stays connected until it has the answer
 
     async def send(msg):
         sent.append(msg)

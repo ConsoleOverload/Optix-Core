@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS portfolios (
     state_json TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     next_expiry INTEGER,               -- earliest expiry (ms) held or on order; NEVER if none
+    rev        INTEGER,                -- copy of the state's revision, so a sync check reads no JSON
+    watch      TEXT,                   -- what the order engine must check; '' if nothing
     PRIMARY KEY (user_id, desk)
 );
 -- one settlement price per underlying per expiry timestamp, so every position on that
@@ -78,9 +80,12 @@ def init() -> None:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(portfolios)")}
-            if "next_expiry" not in cols:  # database from an older version: NULL = not worked out yet
-                conn.execute("ALTER TABLE portfolios ADD COLUMN next_expiry INTEGER")
+            for col, kind in (("next_expiry", "INTEGER"), ("rev", "INTEGER"), ("watch", "TEXT")):
+                if col not in cols:  # database from an older version: NULL = not worked out yet
+                    conn.execute(f"ALTER TABLE portfolios ADD COLUMN {col} {kind}")
             conn.execute("CREATE INDEX IF NOT EXISTS portfolios_next_expiry ON portfolios(next_expiry)")
+            conn.execute("CREATE INDEX IF NOT EXISTS portfolios_armed ON portfolios(user_id, desk) "
+                         "WHERE watch IS NULL OR watch <> ''")
             conn.commit()
         finally:
             conn.close()
@@ -112,19 +117,34 @@ def get_portfolio(user_id: int, desk: str) -> Optional[dict]:
     return json.loads(row["state_json"]) if row else None
 
 
-def put_portfolio(user_id: int, desk: str, state: dict, next_expiry: Optional[int] = None) -> None:
+def put_portfolio(user_id: int, desk: str, state: dict, next_expiry: Optional[int] = None,
+                  watch: Optional[str] = None) -> None:
     blob = json.dumps(state, separators=(",", ":"), allow_nan=False)  # NaN/Infinity is not JSON
     with tx() as c:
         c.execute(
-            "INSERT INTO portfolios(user_id, desk, state_json, updated_at, next_expiry) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(user_id, desk) DO UPDATE SET state_json=excluded.state_json, "
-            "updated_at=excluded.updated_at, next_expiry=excluded.next_expiry",
-            (user_id, desk, blob, now(), next_expiry))
+            "INSERT INTO portfolios(user_id, desk, state_json, updated_at, next_expiry, rev, watch) VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(user_id, desk) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at, "
+            "next_expiry=excluded.next_expiry, rev=excluded.rev, watch=excluded.watch",
+            (user_id, desk, blob, now(), next_expiry, int(state.get("rev") or 0), watch))
 
 
-def set_next_expiry(user_id: int, desk: str, next_expiry: int) -> None:
+def set_index(user_id: int, desk: str, next_expiry: int, rev: int, watch: str) -> None:
     with tx() as c:
-        c.execute("UPDATE portfolios SET next_expiry=? WHERE user_id=? AND desk=?", (next_expiry, user_id, desk))
+        c.execute("UPDATE portfolios SET next_expiry=?, rev=?, watch=? WHERE user_id=? AND desk=?",
+                  (next_expiry, rev, watch, user_id, desk))
+
+
+def revisions(user_id: int) -> dict:
+    """{desk: revision}; None for a desk saved by an older version and not indexed yet."""
+    with tx() as c:
+        return {r["desk"]: r["rev"] for r in c.execute("SELECT desk, rev FROM portfolios WHERE user_id=?", (user_id,))}
+
+
+def watched() -> list:
+    """(user_id, desk, watch) of every desk with orders, stops or alerts; watch is None if not indexed yet."""
+    with tx() as c:
+        rows = c.execute("SELECT user_id, desk, watch FROM portfolios WHERE watch IS NULL OR watch <> ''").fetchall()
+    return [(r["user_id"], r["desk"], json.loads(r["watch"]) if r["watch"] else None) for r in rows]
 
 
 def portfolios_due(now_ms: int) -> list:

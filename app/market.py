@@ -16,7 +16,7 @@ import math
 import statistics
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import bs, config, db, expiry
 from .instruments import Instrument
@@ -221,38 +221,53 @@ def oi_summary(quotes: Dict[float, dict]) -> Optional[dict]:
     if tc + tp <= 0:
         return None
 
-    def payout(x):
-        return (sum(oi * (x - k) for k, oi in calls.items() if x > k)
-                + sum(oi * (k - x) for k, oi in puts.items() if x < k))
+    # what buyers would receive at each strike, in one sweep: moving up a step adds the step for every
+    # call already in the money and takes it off for every put still in the money
+    ks = sorted(set(calls) | set(puts))
+    paid, best, max_pain = sum(oi * (k - ks[0]) for k, oi in puts.items()), None, ks[0]
+    in_calls, in_puts, prev = 0.0, tp, ks[0]
+    for k in ks:
+        paid += (in_calls - in_puts) * (k - prev)
+        if best is None or paid < best - 1e-9 * max(1.0, abs(best)):
+            best, max_pain = paid, k
+        in_calls += calls.get(k, 0)
+        in_puts -= puts.get(k, 0)
+        prev = k
     return {
         "calls": round(tc, 2), "puts": round(tp, 2), "pcr": round(tp / tc, 3) if tc else None,
-        "max_pain": min(sorted(set(calls) | set(puts)), key=payout),
+        "max_pain": max_pain,
         "top_call": max(calls, key=calls.get) if tc else None, "top_put": max(puts, key=puts.get) if tp else None,
         "calls_chg": None if chg["C"] is None else round(chg["C"], 2),
         "puts_chg": None if chg["P"] is None else round(chg["P"], 2),
-        "strikes": len(set(calls) | set(puts)),
+        "strikes": len(ks),
     }
 
 
 def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes: Dict[float, dict],
-              atm_iv: Optional[float], step: float, n_side: int, fwd: Optional[float] = None) -> dict:
+              atm_iv: Optional[float], step: float, n_side: int, fwd: Optional[float] = None,
+              extra: Iterable[float] = ()) -> dict:
     """Merge exchange quotes with the model. Every strike gets a mark, IV and Greeks; each cell's
     `src` says which values are exchange-reported and which are Black-Scholes. Bid/ask/last are
     only ever exchange values (None when the exchange did not quote them)."""
+    # time to expiry in whole minutes (5 s on the last day): the model's values then change only when
+    # that matters, so an unchanged chain can be recognised as unchanged
     now = expiry.now_ms()
-    T = bs.years_to(chosen["ts"], now)
+    step_ms = 60_000 if chosen["ts"] - now > 86_400_000 else 5_000
+    T = bs.years_to(chosen["ts"], now - now % step_ms)
     r = RATE[inst.currency]
     F = fwd or S
     if quotes:
         strikes = sorted(quotes)
         i = min(range(len(strikes)), key=lambda j: abs(strikes[j] - S))
         strikes = strikes[max(0, i - n_side): i + n_side + 1]
+        near = sorted(strikes, key=lambda k: abs(k - S))[:5]
+        strikes = sorted({*strikes, *(k for k in extra if k in quotes)})
     else:
         atm_k = round(S / step) * step
         strikes = [round(atm_k + j * step, 6) for j in range(-n_side, n_side + 1) if atm_k + j * step > 0]
+        strikes = sorted({*strikes, *(k for k in extra if k > 0)})
     # ATM IV from live data when we have it (median of the 5 nearest strikes)
     if quotes:
-        near = sorted(strikes, key=lambda k: abs(k - S))[:5]
         ivs = [v for k in near for q in quotes.get(k, {}).values() if (v := _pos(q.get("iv")))]
         if ivs:
             atm_iv = statistics.median(ivs) / 100.0
@@ -369,17 +384,17 @@ def _nse_expiries(inst: Instrument) -> Tuple[List[dict], bool]:
     return _calendar_expiries(inst), False
 
 
-def _model_chain(inst, exps, chosen, notes, n_side, step_frac=0.0075) -> dict:
+def _model_chain(inst, exps, chosen, notes, n_side, extra, step_frac=0.0075) -> dict:
     spot = get_spot(inst)
     iv, ivsrc = model_atm_vol(inst)
     S = spot["price"]
-    body = _assemble(inst, S, exps, chosen, {}, iv, inst.step or bs.nice_step(S, step_frac), n_side)
+    body = _assemble(inst, S, exps, chosen, {}, iv, inst.step or bs.nice_step(S, step_frac), n_side, extra=extra)
     return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": None, "iv_anchor": ivsrc,
             "source": f"Black-Scholes model (spot: {spot['source']}; volatility: {ivsrc})",
             "live": False, "stale": spot["stale"], "data_time": spot.get("time") or expiry.now_ms()}
 
 
-def _groww_chain(inst, exps, chosen, notes, n_side) -> Optional[dict]:
+def _groww_chain(inst, exps, chosen, notes, n_side, extra) -> Optional[dict]:
     """Live chain from Groww, or None when it is not configured or not answering."""
     if not groww.enabled():
         return None
@@ -393,25 +408,26 @@ def _groww_chain(inst, exps, chosen, notes, n_side) -> Optional[dict]:
     S = c["spot"]
     if not c["stale"]:
         _remember(inst.sym, S, "Groww option chain")
-    body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side)
+    body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, extra=extra)
     spot = {"price": S, "source": "Groww option chain (underlying value)", "stale": c["stale"],
             "time": c["fetched"], "fetched": c["fetched"]}
     return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": "Groww", "iv_anchor": None,
             "source": "Groww option chain", "live": True, "stale": c["stale"], "data_time": c["fetched"]}
 
 
-def _chain_nse(inst, requested, n_side):
+def _chain_nse(inst, requested, n_side, extra=()):
     exps, exps_live = _nse_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, "IN")
     notes = [notice] if notice else []
     if not exps_live:
         notes.append("Expiry dates come from the NSE rules calendar (NSE's own list was unreachable)")
     try:
-        c = nse.chain(inst.nse, inst.nse_type, dt.date.fromisoformat(chosen["code"]), config.CHAIN_TTL)
+        shut = expiry.session("IN", inst.kind)["state"] == "closed"      # nothing moves: ask NSE less often
+        c = nse.chain(inst.nse, inst.nse_type, dt.date.fromisoformat(chosen["code"]), max(config.CHAIN_TTL, 60) if shut else config.CHAIN_TTL)
         S = c["spot"]
         if not c["stale"]:
             _remember(inst.sym, S, "NSE option chain")
-        body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side)
+        body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, extra=extra)
         spot = {"price": S, "source": "NSE option chain (underlying value)", "stale": c["stale"],
                 "time": c.get("as_of") or c["fetched"], "fetched": c["fetched"]}
         return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": "NSE", "iv_anchor": None,
@@ -419,15 +435,15 @@ def _chain_nse(inst, requested, n_side):
                 "data_time": c.get("as_of") or c["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
     except Exception as e:
         log.info("NSE chain failed for %s: %s", inst.sym, e)
-    res = _groww_chain(inst, exps, chosen, notes, n_side)
+    res = _groww_chain(inst, exps, chosen, notes, n_side, extra)
     if not res:
         notes.append("NSE option chain unavailable right now; prices come from the Black-Scholes model")
-        res = _model_chain(inst, exps, chosen, notes, n_side)
+        res = _model_chain(inst, exps, chosen, notes, n_side, extra)
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
 
-def _chain_crypto(inst, requested, n_side):
+def _chain_crypto(inst, requested, n_side, extra=()):
     spot = get_spot(inst)
     S = spot["price"]
     notes = []
@@ -448,7 +464,7 @@ def _chain_crypto(inst, requested, n_side):
         quotes = chains[dt.date.fromisoformat(chosen["code"])]
         fwds = [q.get("fwd") for row in quotes.values() for q in row.values() if q.get("fwd")]
         fwd = statistics.median(fwds) if fwds else None
-        body = _assemble(inst, S, exps, chosen, quotes, None, 0, n_side, fwd=fwd)
+        body = _assemble(inst, S, exps, chosen, quotes, None, 0, n_side, fwd=fwd, extra=extra)
         return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": venue, "iv_anchor": None,
                 "source": f"{venue} options", "live": True, "stale": bool(data["stale"] or spot["stale"]),
                 "data_time": data["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
@@ -457,17 +473,17 @@ def _chain_crypto(inst, requested, n_side):
     if notice:
         notes.append(notice)
     notes.append("Expiry dates follow a standard crypto calendar because no option venue was reachable")
-    res = _model_chain(inst, exps, chosen, notes, n_side, step_frac=0.02)
+    res = _model_chain(inst, exps, chosen, notes, n_side, extra, step_frac=0.02)
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
 
-def _chain_calendar_model(inst, requested, n_side):
+def _chain_calendar_model(inst, requested, n_side, extra=()):
     exps = _calendar_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, inst.desk)
     notes = [notice] if notice else []
-    res = _groww_chain(inst, exps, chosen, notes, n_side) if inst.desk == "IN" else None
-    res = res or _model_chain(inst, exps, chosen, notes, n_side)
+    res = _groww_chain(inst, exps, chosen, notes, n_side, extra) if inst.desk == "IN" else None
+    res = res or _model_chain(inst, exps, chosen, notes, n_side, extra)
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
@@ -476,13 +492,16 @@ def _feed(live: bool, stale: bool) -> str:
     return "stale" if stale else ("live" if live else "model")
 
 
-def get_chain(inst: Instrument, requested: Optional[str] = None, n_side: int = 20) -> dict:
+def get_chain(inst: Instrument, requested: Optional[str] = None, n_side: int = 20,
+              extra: Iterable[float] = ()) -> dict:
+    """Chain around spot. `extra` adds strikes held outside that window, so they are valued from the
+    exchange's own quote rather than an estimate."""
     if inst.nse:
-        res = _chain_nse(inst, requested, n_side)
+        res = _chain_nse(inst, requested, n_side, extra)
     elif inst.kind == "crypto":
-        res = _chain_crypto(inst, requested, n_side)
+        res = _chain_crypto(inst, requested, n_side, extra)
     else:
-        res = _chain_calendar_model(inst, requested, n_side)
+        res = _chain_calendar_model(inst, requested, n_side, extra)
     spot, body, chosen = res["spot"], dict(res["body"]), res["chosen"]
     counts = body.pop("counts")
     perp = perp_info(inst)

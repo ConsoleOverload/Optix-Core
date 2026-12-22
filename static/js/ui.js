@@ -91,7 +91,7 @@ export const confirmDialog = opts => dialog(opts);
 
 // ------------------------------------------------------------------ menus (role=menu, arrow keys)
 export function bindMenu(button, menu, { onOpen } = {}) {
-  const items = () => Array.from(menu.querySelectorAll('[role="menuitem"]:not([hidden])'));
+  const items = () => Array.from(menu.querySelectorAll('[role="menuitem"]:not([hidden])')).filter(b => b.offsetParent !== null);
   const close = (refocus = false) => {
     if (menu.hidden) return;
     menu.hidden = true; button.setAttribute('aria-expanded', 'false');

@@ -105,7 +105,7 @@ class Settlement(unittest.TestCase):
 
     def _state(self, pos, orders=()):
         st = portfolio.fresh_state("IN")
-        st["pos"], st["pendingOrders"] = pos, list(orders)
+        st["pos"], st["pendingOrders"], st["costs"] = pos, list(orders), False   # charges: test_engine.py
         return st
 
     def test_itm_long_otm_short_and_order_cancel(self):

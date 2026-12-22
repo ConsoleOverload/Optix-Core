@@ -1,6 +1,8 @@
 // Frontend unit tests (no browser, no dependencies).  Run:  node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 
 // minimal browser stand-ins, enough for modules that only touch the DOM when they render
 const store = new Map();
@@ -13,6 +15,8 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 const { esc, safeCell, toCsv, shortDate, weekday } = await import('../static/js/util.js');
 const { S } = await import('../static/js/state.js');
 const { positionsTable, ordersTable, updatePositionCells } = await import('../static/js/positions.js');
+const { orderFee } = await import('../static/js/costs.js');
+const { attribute, verdict, strategies, patterns } = await import('../static/js/coach.js');
 const persist = await import('../static/js/persist.js');
 const { margin, probProfit, analyzePayoff, N, YEAR_MS, bs } = await import('../static/js/pricing.js');
 const { nextId } = await import('../static/js/trade.js');
@@ -20,7 +24,10 @@ const { pollingPaused, pollActive } = await import('../static/js/market.js');
 const { strikeIndex } = await import('../static/js/oi.js');
 const { plainWords, dateSteps } = await import('../static/js/ticket.js');
 
+const CASES = JSON.parse(readFileSync(new URL('./costs.json', import.meta.url)));
+const RATES = JSON.parse(execFileSync(process.platform === 'win32' ? 'py' : 'python3', ['-c', 'import json; from app import costs; print(json.dumps(costs.RATES))'], { cwd: new URL('..', import.meta.url) }));   // the server's own rates
 const desk = (o = {}) => ({ cash: 100, start: 100, real: 0, pos: [], pendingOrders: [], journal: [], uid: 0, notices: [], equity: [], rev: 0, ...o });
+const near = (a, b, eps = 1e-3) => assert.ok(Math.abs(a - b) < eps, `${a} vs ${b}`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
 
@@ -98,14 +105,76 @@ test('a conflict loads the server state', async () => {
   assert.deepEqual([S.pf.IN.cash, S.pf.IN.rev, persist.hasUnsaved()], [55, 9, false]);
 });
 
-test('polling rests only when hidden with nothing at stake', () => {
-  S.pf.IN = desk(); S.pf.GL = desk();
+test('polling rests whenever the page is hidden', () => {
   assert.equal(pollingPaused(), false);
   document.hidden = true;
   assert.equal(pollingPaused(), true);
-  S.pf.GL.pendingOrders.push({ id: 1 });
-  assert.equal(pollingPaused(), false);
   document.hidden = false;
+});
+
+test('charges and margin match the server', () => {
+  S.costs = RATES; S.pf.IN = desk(); S.pf.GL = desk();
+  for (const c of CASES.orders) near(orderFee(c.desk, c.sym, c.c, c.q, c.px, c.spot, c.maker), c.fee, 1e-5);
+  S.inst.SOL = { sym: 'SOL', desk: 'GL', lot: 1 };
+  for (const c of CASES.margins) { S.spot.SOL = c.spot; near(margin(c.legs.map(([x, K, q, e]) => ({ u: 'SOL', c: x, K, q, e, lev: 5 }))), c.margin, 1e-9); }
+  S.pf.IN.costs = false;
+  assert.equal(orderFee('IN', 'NIFTY', 'C', 65, 100, 1), 0);
+  S.costs = null;
+});
+
+test('unchanged history is not sent again', async () => {
+  const old = [{ id: 1, pl: 5 }];
+  persist.adopt('IN', desk({ journal: old, equity: [{ t: 1 }], cash: 1 }));
+  const sent = [];
+  globalThis.fetch = async (_u, o) => {
+    const b = JSON.parse(o.body); sent.push(b);
+    return reply(200, { state: { ...b, rev: b.rev + 1 }, events: [] });
+  };
+  S.pf.IN.cash = 2; persist.save('IN'); await persist.flushSaves();
+  assert.deepEqual([sent[0].cash, 'journal' in sent[0], 'equity' in sent[0]], [2, false, false]);
+  assert.deepEqual([S.pf.IN.journal, S.pf.IN.rev], [old, 1]);           // still here after the reply left it out
+  S.pf.IN.journal[0].note = 'x'; persist.save('IN'); await persist.flushSaves();
+  assert.deepEqual([sent[1].journal[0].note, 'equity' in sent[1]], ['x', false]);
+  S.pf.IN.cash = 3; persist.save('IN'); await persist.flushSaves();
+  assert.equal('journal' in sent[2], false);
+});
+
+test('sync adopts server changes but never an unsaved desk', async () => {
+  persist.adopt('IN', desk({ rev: 3 })); persist.adopt('GL', desk({ rev: 1 }));
+  let url;
+  globalThis.fetch = async u => { url = u; return reply(200, { portfolios: { GL: desk({ rev: 2, cash: 77 }), IN: desk({ rev: 2, cash: 1 }) } }); };
+  await persist.sync();
+  assert.match(url, /IN=3&GL=1/);
+  assert.deepEqual([S.pf.GL.cash, S.pf.IN.cash], [77, 100]);              // an older revision is ignored
+  S.pf.GL.cash = 5; persist.save('GL');
+  globalThis.fetch = async u => (String(u).includes('sync') ? reply(200, { portfolios: { GL: desk({ rev: 9, cash: 0 }) } }) : reply(200, { state: desk({ rev: 3, cash: 5 }), events: [] }));
+  await persist.sync();
+  assert.equal(S.pf.GL.cash, 5);
+  await persist.flushSaves();
+});
+
+test('the coach splits a result into parts that add up', () => {
+  const t0 = Date.UTC(2029, 11, 1), t1 = Date.UTC(2029, 11, 11);
+  const j = { u: 'SOL', c: 'C', K: 100, q: 2, e: 6, x: 5, pl: -2.5, fee: 0.5, t0, t1, exp: '2030-01-01', s0: 100, iv0: 60, s1: 104, iv1: 40 };
+  const a = attribute(j, 'GL');
+  near(a.dir + a.time + a.vol + a.other, -2, 1e-9);
+  near(a.gross + a.fee, a.net, 1e-9);
+  assert.ok(a.dir > 0 && a.time < 0 && a.vol < 0);
+  assert.match(verdict(a, [j], 'GL').text, /^You were right about the price/);
+  const sold = attribute({ ...j, q: -2, pl: 1.5 }, 'GL');
+  near(sold.vol, -a.vol, 1e-9);                                            // the seller's result mirrors the buyer's
+  const held = attribute({ ...j, t1: Date.UTC(2030, 0, 1, 8), iv1: undefined, settled: true, x: 4, pl: -4.5 }, 'GL');
+  near(held.vol, 0, 1e-9); near(held.dir + held.time + held.other, -4, 1e-9);
+  assert.equal(attribute({ ...j, s0: undefined }, 'GL'), null);            // not recorded: not guessed
+  assert.deepEqual([attribute({ c: 'F', pl: 9, fee: 1 }, 'GL').dir], [10]);
+});
+
+test('coach patterns need enough trades and count strategies once', () => {
+  const t = (pl, h, g) => ({ u: 'SOL', c: 'F', q: 1, pl, fee: 0, t0: 1e12, t1: 1e12 + h * 36e5, g, id: Math.random() });
+  assert.equal(strategies([t(1, 1, 5), t(2, 1, 5), t(3, 1)]).length, 2);
+  assert.deepEqual(patterns([t(-9, 1), t(-9, 1)], 'GL'), []);
+  const p = patterns([t(1, 1), t(1, 1), t(1, 1), t(-5, 40), t(-5, 40)], 'GL').map(x => x.text).join(' ');
+  assert.match(p, /average loss .* 5\.0 times/); assert.match(p, /hold losing trades/);
 });
 
 test('a slow chain request is not repeated', async () => {
@@ -140,7 +209,6 @@ test('capital for a defined-risk spread equals its maximum loss', () => {
   near(margin([leg('C', 100, 1, 5)]), 0);
 });
 
-const near = (a, b, eps = 1e-3) => assert.ok(Math.abs(a - b) < eps, `${a} vs ${b}`);
 test('probability of profit matches Black-Scholes', () => {
   const S0 = 100, vol = 0.2, T = 0.25, r = 0.065, sd = vol * Math.sqrt(T);
   const above = K => N((Math.log(S0 / K) + (r - vol * vol / 2) * T) / sd);

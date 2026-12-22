@@ -1,5 +1,7 @@
 // Terminal view: market header, chart panel, chain, ticket and the positions/orders/activity
 // workspace. Also owns instrument switching and the expiry roll (judged on the server clock).
+import { alertsPanel, bindAlerts } from './alerts.js';
+import { openReview } from './coach.js';
 import { S, on, curDesk, deskOf, emit, getPref, setPref } from './state.js';
 import { serverNow } from './api.js';
 import { getChain, chainKey, expiryInfo, priceInfo, deskMetrics } from './pricing.js';
@@ -11,7 +13,7 @@ import { exitPosition, exitMany, cancelOrders, setLevel } from './trade.js';
 import { save, requestSettle, recordEquity, legacyData, importLegacy } from './persist.js';
 import { setPickerLabel } from './picker.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
-import { $, esc, icon, money, px, pct, tone, timeIn, ago, contract, localDateTime, DESKS, KIND_LABEL, expiryLong, num, shortDate } from './util.js';
+import { $, esc, icon, money, px, pct, tone, timeIn, ago, contract, localDateTime, DESKS, KIND_LABEL, expiryLong, num, shortDate, keepFocus } from './util.js';
 
 let wsTab = 'pos';
 let wsSort = null;
@@ -144,10 +146,12 @@ function renderMarketHeader() {
       ${i.has_perp ? '<div><dt title="Perpetual futures mark price">Perp mark</dt><dd id="mPerp">—</dd></div>' : ''}
     </dl>
     <div class="mkt-actions">
+      <button type="button" class="icon-btn sm" id="mAlert" title="Set an alert">${icon('bell')}<span class="sr-only">Set an alert</span></button>
       <button type="button" class="btn btn-secondary btn-sm" id="mDesk" title="Go to the ${DESKS[other].name} (${esc(DESKS[other].scope)})">${DESKS[other].name}${icon('arrow-right', 'ic-sm')}</button>
       <button type="button" class="btn btn-secondary btn-sm" id="mChart" aria-pressed="${showChart}" aria-controls="tvPanel">${icon('candles', 'ic-sm')}Chart</button>
     </div>`;
   $('#mChart').addEventListener('click', () => setChart(!showChart));
+  $('#mAlert').addEventListener('click', () => { wsTab = 'al'; renderWorkspace(); $('#workspace').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); $('#alLevel').focus({ preventScroll: true }); });
   $('#mDesk').addEventListener('click', () => {
     const last = getPref('last' + other);
     selectInstrument(S.inst[last] && deskOf(last) === other ? last : other === 'IN' ? 'NIFTY' : 'BTC');
@@ -236,9 +240,10 @@ function initWorkspace() {
   const ws = $('#workspace');
   ws.innerHTML = `
     <div class="panel-head">
-      <div class="ws-tabs" role="tablist" aria-label="Positions, orders and activity" id="wsTabs">
+      <div class="ws-tabs" role="tablist" aria-label="Positions, orders, alerts and activity" id="wsTabs">
         <button type="button" role="tab" class="ws-tab" data-tab="pos" aria-controls="wsPanel">Positions <span class="count" id="wsPosN">0</span></button>
         <button type="button" role="tab" class="ws-tab" data-tab="ord" aria-controls="wsPanel">Orders <span class="count" id="wsOrdN">0</span></button>
+        <button type="button" role="tab" class="ws-tab" data-tab="al" aria-controls="wsPanel">Alerts <span class="count" id="wsAlN">0</span></button>
         <button type="button" role="tab" class="ws-tab" data-tab="act" aria-controls="wsPanel">Activity</button>
       </div>
       <div class="ws-pl" id="wsPl"></div>
@@ -246,6 +251,7 @@ function initWorkspace() {
     </div>
     <div class="ws-body" id="wsPanel" role="tabpanel" tabindex="0" aria-label="Positions"></div>`;
   bindTabs($('#wsTabs'), t => { wsTab = t; renderWorkspace(); });
+  bindAlerts(ws, renderWorkspace);
   ws.addEventListener('click', async e => {
     const t = e.target.closest('button, input[type="checkbox"]');
     if (!t) return;
@@ -257,8 +263,10 @@ function initWorkspace() {
       const p = S.pf[dk].pos.find(x => x.id === +d.exit);
       if (p && exitPosition(dk, p.id, { why: 'Manual exit', kind: 'manual' })) {
         save(dk); recordEquity(dk, true); emit('portfolio', { desk: dk });
-        toast(`Closed ${contract(p)}.`, { kind: 'success' });
       }
+    } else if (d.review) {
+      const j = S.pf[dk].journal[+d.review];
+      if (j) openReview(dk, j);
     } else if (d.cancel) {
       cancelOrders(dk, [+d.cancel]);
       toast('Limit order cancelled.', { kind: 'info' });
@@ -273,6 +281,12 @@ function initWorkspace() {
     const p = S.pf[dk].pos.find(x => x.id === +el.dataset.pid);
     if (!p) return;
     if (el.value && !(v > 0)) { el.setAttribute('aria-invalid', 'true'); toast('Enter a positive price, or clear the box to remove it.', { kind: 'warn' }); return; }
+    const m = priceInfo(p.u, p.K, p.c, p.exp, p.expTs), sl = el.dataset.level === 'sl';
+    if (el.value && m && (p.q > 0) === sl ? v >= m.v : el.value && m && v <= m.v) {     // it would trigger at once
+      el.setAttribute('aria-invalid', 'true');
+      toast(`${sl ? 'A stop-loss' : 'A target'} on this position must be ${(p.q > 0) === sl ? 'below' : 'above'} the current price of ${px(m.v, dk)}.`, { kind: 'warn' });
+      return;
+    }
     el.removeAttribute('aria-invalid');
     setLevel(dk, p.id, el.dataset.level, v);
     toast(el.value ? `${el.dataset.level === 'sl' ? 'Stop-loss' : 'Target'} for ${contract(p)} set at ${px(v, dk)}.` : `${el.dataset.level === 'sl' ? 'Stop-loss' : 'Target'} removed for ${contract(p)}.`, { kind: 'info' });
@@ -288,6 +302,7 @@ export function renderWorkspace() {
   setTabState($('#wsTabs'), wsTab);
   $('#wsPosN').textContent = s.pos.length;
   $('#wsOrdN').textContent = s.pendingOrders.length;
+  $('#wsAlN').textContent = (s.alerts || []).length;
   const panel = $('#wsPanel'), tools = $('#wsTools');
   const pos = visiblePositions(dk), ord = visibleOrders(dk);
   tools.innerHTML = `<label class="check"><input type="checkbox" id="wsThisOnly" ${thisOnly ? 'checked' : ''}> Only ${esc(S.und)}</label>
@@ -295,7 +310,7 @@ export function renderWorkspace() {
     ${wsTab === 'pos' && pos.length ? `<button type="button" class="btn btn-danger btn-sm" id="wsExitAll">Exit ${thisOnly ? esc(S.und) + ' ' : ''}positions…</button>` : ''}
     ${wsTab === 'ord' && ord.length ? `<button type="button" class="btn btn-secondary btn-sm" id="wsCancelAll">Cancel ${ord.length > 1 ? 'all' : ''}…</button>` : ''}
     ${wsTab === 'act' ? '<a class="btn btn-quiet btn-sm" href="#/journal">Open journal' + icon('arrow-right', 'ic-sm') + '</a>' : ''}`;
-  panel.setAttribute('aria-label', wsTab === 'pos' ? 'Open positions' : wsTab === 'ord' ? 'Pending limit orders' : 'Recent activity');
+  panel.setAttribute('aria-label', wsTab === 'pos' ? 'Open positions' : wsTab === 'ord' ? 'Pending limit orders' : wsTab === 'al' ? 'Alerts' : 'Recent activity');
   const scope = thisOnly ? `${S.und} on the ${DESKS[dk].name}` : `the ${DESKS[dk].name}`;
   if (wsTab === 'pos') {
     panel.innerHTML = positionsTable(pos, dk, { sort: wsSort, emptyHtml: `<div class="empty"><h3>No open positions on ${esc(scope)}</h3><p>Select a strike in the option chain or load a strategy preset, then place a paper order.</p></div>` });
@@ -303,7 +318,8 @@ export function renderWorkspace() {
   } else if (wsTab === 'ord') {
     panel.innerHTML = ordersTable(ord, dk, { emptyHtml: `<div class="empty"><h3>No pending orders on ${esc(scope)}</h3><p>Switch the ticket to <b>Limit</b> to rest an order at your price.</p></div>` });
     updateOrderCells(panel, dk);
-  } else panel.innerHTML = activityList(dk);
+  } else if (wsTab === 'al') keepFocus(panel, () => { const el = $('#alLevel'), v = el ? el.value : ''; panel.innerHTML = alertsPanel(dk); if (v) $('#alLevel').value = v; });
+  else panel.innerHTML = activityList(dk);
   updateDeskPl(dk);
 }
 
@@ -325,16 +341,16 @@ function updateDeskPl(dk) {
 function activityList(dk) {
   const s = S.pf[dk];
   const items = [
-    ...s.journal.slice(-30).map(j => ({ t: j.t1, kind: j.settled ? 'settled' : 'closed', j })),
-    ...(s.notices || []).filter(n => n.kind === 'cancelled').map(n => ({ t: n.ts, kind: 'notice', n })),
+    ...s.journal.slice(-30).map((j, i, a) => ({ t: j.t1, kind: j.settled ? 'settled' : 'closed', j, at: s.journal.length - a.length + i })),
+    ...(s.notices || []).filter(n => ['cancelled', 'filled', 'rejected', 'alert'].includes(n.kind)).map(n => ({ t: n.ts, kind: 'notice', n })),
   ].sort((a, b) => b.t - a.t).slice(0, 15);
   if (!items.length) return `<div class="empty"><h3>No activity yet on the ${DESKS[dk].name}</h3><p>Closed trades, stop-loss and target exits, and expiry settlements appear here.</p></div>`;
   return `<ul class="activity">${items.map(it => {
-    if (it.kind === 'notice') return `<li>${icon('info')}<span>${esc(it.n.text)}</span><span class="when">${esc(ago(serverNow() - it.t))}</span></li>`;
+    if (it.kind === 'notice') return `<li>${icon(it.n.kind === 'alert' ? 'bell' : it.n.kind === 'filled' ? 'check' : 'info')}<span>${esc(it.n.text)}</span><span class="when">${esc(ago(serverNow() - it.t))}</span></li>`;
     const j = it.j;
     return `<li>${icon(j.settled ? 'hourglass' : j.kind === 'stop' ? 'shield' : j.kind === 'target' ? 'target' : 'check')}
       <span><b>${esc(contract(j))}</b> ${j.settled ? 'settled at expiry' : 'closed'} · <span class="${tone(j.pl)}">${money(j.pl, dk, { sign: true })}</span>
-      <span class="sub-line">${esc(j.n || '')}</span></span><span class="when" title="${esc(localDateTime(j.t1))}">${esc(ago(serverNow() - j.t1))}</span></li>`;
+      <span class="sub-line">${esc(j.n || '')}</span> <button type="button" class="btn-link" data-review="${it.at}">Review</button></span><span class="when" title="${esc(localDateTime(j.t1))}">${esc(ago(serverNow() - j.t1))}</span></li>`;
   }).join('')}</ul>`;
 }
 
@@ -342,12 +358,12 @@ async function exitAllFlow(dk) {
   const list = visiblePositions(dk);
   if (!list.length) return;
   let est = 0, priced = true;
-  for (const p of list) { const i = priceInfo(p.u, p.K, p.c, p.exp, p.expTs); if (i) est += (i.v - p.e) * p.q; else priced = false; }
+  for (const p of list) { const i = priceInfo(p.u, p.K, p.c, p.exp, p.expTs); if (i) est += (i.v - p.e) * p.q - (p.fee || 0); else priced = false; }
   const ok = await dialog({
     title: `Exit ${list.length} position${list.length > 1 ? 's' : ''}?`,
-    body: `<p>Every ${thisOnly ? esc(S.und) + ' ' : ''}position on the <b>${DESKS[dk].name}</b> will be closed at its current mark and recorded in the journal. This can't be undone.</p>
+    body: `<p>Every ${thisOnly ? esc(S.und) + ' ' : ''}position on the <b>${DESKS[dk].name}</b> will be closed at the current bid or ask, less charges, and recorded in the journal. This can't be undone.</p>
       <p class="faint">${list.map(p => esc(contract(p))).join(', ')}</p>
-      <p>Estimated realised P&amp;L at current marks: <b class="${tone(est)}">${money(est, dk, { sign: true })}</b>${priced ? '' : ' (some marks are still loading)'}.</p>`,
+      <p>Estimated P&amp;L at current marks, before exit charges: <b class="${tone(est)}">${money(est, dk, { sign: true })}</b>${priced ? '' : ' (some marks are still loading)'}.</p>`,
     confirm: `Exit ${list.length} position${list.length > 1 ? 's' : ''}`, tone: 'danger-solid', focus: 'cancel',
   });
   if (!ok) return;

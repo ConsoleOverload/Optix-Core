@@ -138,7 +138,7 @@ function renderExposure() {
     });
     let worst = '—';
     if (S0 && ps.every(p => p.c === 'F' || p.expTs > serverNow())) {
-      const a = analyzePayoff(legs, S0, dk);
+      const a = analyzePayoff(legs, S0, dk, ps.reduce((x, p) => x + (p.fee || 0), 0));
       worst = a.unlimitedLoss ? '<span class="neg">Unlimited</span>' : `<span class="${tone(a.maxLoss)}">${money(Math.min(0, a.maxLoss), dk, { sign: true })}</span>`;
     }
     return `<tr><td class="l"><b>${esc(u)}</b><span class="sub-line">${ps.length} position${ps.length === 1 ? '' : 's'}</span></td>

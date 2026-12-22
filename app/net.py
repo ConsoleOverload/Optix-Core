@@ -2,6 +2,7 @@
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import requests
@@ -108,9 +109,14 @@ class TTLCache:
     """fetch(key, ttl, fn): fresh value if younger than ttl; otherwise recompute.
     If recompute fails and a value younger than `stale_ttl` exists, it is returned with stale=True.
     Concurrent callers for the same key wait for one fetch (no stampede on upstream APIs).
+    Just after expiry (within REFRESH_AHEAD of the ttl) the previous value is served at once and
+    refreshed in the background, so a page that keeps polling never waits for an exchange.
     The returned Hit carries the fetch time so callers can report data freshness honestly."""
 
+    REFRESH_AHEAD = 0.75
+
     def __init__(self):
+        self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="refresh")
         self._data: Dict[Any, Tuple[float, Any]] = {}
         self._locks: Dict[Any, threading.Lock] = {}
         self._guard = threading.Lock()
@@ -129,6 +135,9 @@ class TTLCache:
         hit = self._data.get(key)
         if hit and time.time() - hit[0] < ttl:
             return Hit(hit[1], False, hit[0])
+        if hit and time.time() - hit[0] < ttl * (1 + self.REFRESH_AHEAD):
+            self._refresh(key, fn)
+            return Hit(hit[1], False, hit[0])
         with self._lock_for(key):
             hit = self._data.get(key)
             if hit and time.time() - hit[0] < ttl:
@@ -142,6 +151,24 @@ class TTLCache:
             now = time.time()
             self._data[key] = (now, val)
             return Hit(val, False, now)
+
+    def _refresh(self, key, fn) -> None:
+        """Fetch a new value in the background, unless that is already happening."""
+        lk = self._lock_for(key)
+        if not lk.acquire(blocking=False):
+            return
+
+        def run():
+            try:
+                self._data[key] = (time.time(), fn())
+            except Exception:  # noqa: BLE001 - the next foreground fetch reports it (the breaker has counted it)
+                pass
+            finally:
+                lk.release()
+        try:
+            self._pool.submit(run)
+        except RuntimeError:   # shutting down
+            lk.release()
 
     def get(self, key, ttl: float, fn: Callable[[], Any], stale_ttl: float = 900) -> Tuple[Any, bool]:
         hit = self.fetch(key, ttl, fn, stale_ttl)

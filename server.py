@@ -14,8 +14,11 @@ Account (login required)
   GET  /api/portfolio              both desks (expired contracts settled on read)
   PUT  /api/portfolio/{desk}       save a desk (expired contracts settled on write)
   POST /api/portfolio/settle       force a settlement pass now
+  GET  /api/sync?IN=&GL=           desks whose revision differs from the one given
 """
 import asyncio
+import hashlib
+import json
 import logging
 from contextlib import asynccontextmanager, suppress
 from typing import Optional
@@ -23,10 +26,11 @@ from typing import Optional
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import auth, config, db, expiry, market, portfolio
+from app import assets, auth, config, costs, db, engine, expiry, market, portfolio
 from app.instruments import ALL, resolve
 from app.net import BREAKERS
 from app.providers import groww
@@ -36,32 +40,37 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("paperdesk")
 
 
-async def _settle_loop():
+async def _every(seconds: float, name: str, job):
     while True:
         try:
-            n = await run_in_threadpool(portfolio.settle_all)
+            n = await run_in_threadpool(job)
             if n:
-                log.info("background settlement: %d event(s)", n)
+                log.info("%s: %d event(s)", name, n)
         except Exception as e:  # keep the loop alive
-            log.warning("settlement loop error: %s", e)
-        await asyncio.sleep(config.SETTLE_LOOP_SECONDS)
+            log.warning("%s loop error: %s", name, e)
+        await asyncio.sleep(seconds)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init()
-    task = asyncio.create_task(_settle_loop())
+    tasks = [asyncio.create_task(_every(config.SETTLE_LOOP_SECONDS, "settlement", portfolio.settle_all)),
+             asyncio.create_task(_every(config.ORDER_LOOP_SECONDS, "orders", engine.run_once))]
     try:
         yield
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 # the interactive API docs are off: they would publish the whole API surface to anyone who can connect
 app = FastAPI(title="Paper Desk", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(Guard)  # same-origin writes, body size limits, security headers
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
+app.mount("/s", assets.Versioned(directory=str(config.STATIC_DIR)), name="versioned")
 app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static")
 
 
@@ -101,14 +110,14 @@ def require_user(request: Request) -> dict:
 def index(request: Request):
     if not auth.current_user(request):
         return RedirectResponse("/login", status_code=303)
-    return FileResponse(config.STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
+    return assets.page("index.html")
 
 
 @app.get("/login", include_in_schema=False)
 def login_page(request: Request):
     if auth.current_user(request):
         return RedirectResponse("/", status_code=303)
-    return FileResponse(config.STATIC_DIR / "login.html", headers={"Cache-Control": "no-store"})
+    return assets.page("login.html")
 
 
 # ------------------------------------------------------------------ market data
@@ -120,7 +129,7 @@ def public_config():
 
 @app.get("/api/instruments")
 def instruments():
-    return {"instruments": [i.public() for i in ALL]}
+    return {"instruments": [i.public() for i in ALL], "costs": costs.RATES}
 
 
 def _inst(sym: str):
@@ -130,14 +139,32 @@ def _inst(sym: str):
     return inst
 
 
+def _strikes(text: str) -> tuple:
+    out = set()
+    for part in text.split(",")[:60]:
+        with suppress(ValueError):
+            v = float(part)
+            if 0 < v < 1e9:
+                out.add(v)
+    return tuple(sorted(out))
+
+
 @app.get("/api/chain")
 def chain(sym: str = Query(..., max_length=32), expiry: Optional[str] = Query(None, max_length=16),
-          strikes: int = Query(20, ge=5, le=60)):
+          strikes: int = Query(20, ge=5, le=60), ks: str = Query("", max_length=600), have: str = Query("", max_length=16)):
+    """ks: comma-separated strikes to include even when they are outside the window around spot.
+    have: the `v` of the chain the browser holds. If nothing has changed the answer is just {same: true}."""
     inst = _inst(sym)
     try:
-        return market.get_chain(inst, expiry, strikes)
+        data = market.get_chain(inst, expiry, strikes, extra=_strikes(ks))
     except market.NoData as e:
         return JSONResponse({"error": str(e), "sym": inst.sym}, status_code=503)
+    now = data.pop("server_time")
+    text = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    v = hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:12]
+    if have == v:
+        return {"same": True, "server_time": now}
+    return Response(f'{text[:-1]},"v":"{v}","server_time":{now}}}', media_type="application/json")
 
 
 @app.get("/api/quote")
@@ -222,8 +249,19 @@ def get_portfolios(user: dict = Depends(require_user)):
 def put_portfolio(desk: str, body: dict = Body(...), user: dict = Depends(require_user)):
     if desk not in portfolio.DESKS:
         raise HTTPException(status_code=404, detail="unknown desk")
-    state, events = portfolio.save(user["id"], desk, body)
+    keep = tuple(k for k in portfolio.HISTORY if k not in body)
+    state, events = portfolio.save(user["id"], desk, body, keep)
+    if keep and not events:      # the client has these already
+        state = {k: v for k, v in state.items() if k not in keep}
     return {"state": state, "events": events, "server_time": expiry.now_ms()}
+
+
+@app.get("/api/sync")
+def sync(IN: int = Query(-1), GL: int = Query(-1), user: dict = Depends(require_user)):
+    """What changed on the server since the browser last looked: usually nothing."""
+    have, revs = {"IN": IN, "GL": GL}, db.revisions(user["id"])
+    changed = {d: portfolio.load(user["id"], d)[0] for d in portfolio.DESKS if d in revs and revs[d] != have[d]}
+    return {"portfolios": changed, "server_time": expiry.now_ms()}
 
 
 @app.post("/api/portfolio/settle")

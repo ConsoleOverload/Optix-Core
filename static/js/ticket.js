@@ -7,6 +7,7 @@ import { getChain, expiryInfo, estFill, quote, priceInfo, lotOf, analyzePayoff, 
 import { orderCheck, placeOptions, placePerp, legQty, nextId } from './trade.js';
 import { payoffChart } from './charts.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
+import { orderFee, costsOn } from './costs.js';
 import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown, clamp, expiryLong } from './util.js';
 
 let mode = 'options';           // options | perp
@@ -87,7 +88,7 @@ export function renderTicket() {
       <section class="ticket-sec" id="tkPayoffSec" hidden>
         <div class="sec-title"><h3>Payoff</h3><span class="faint" id="tkHorizon"></span></div>
         <div class="payoff-box chart-box" id="tkPayoff" aria-describedby="tkReadout"></div>
-        <div class="chart-readout" id="tkReadout">Hover or use the arrow keys on the chart to read values.</div>
+        <div class="chart-readout" id="tkReadout">Touch, hover or use the arrow keys on the chart to read values.</div>
         <div class="legend"><span><i class="lg-exp"></i>At expiry</span><span><i class="lg-today"></i><span id="tkCurve">Today (model)</span></span><span><i class="lg-spot"></i>Spot</span><span>Ticks on zero line = breakevens</span></div>
         <div class="whatif" role="group" aria-labelledby="wiH">
           <div class="sec-title"><h3 id="wiH">What if</h3><button type="button" class="btn btn-quiet btn-sm" id="wiReset" hidden>Reset</button></div>
@@ -126,7 +127,7 @@ function perpMarkup(i) {
       </div>
     </section>
     <section class="ticket-sec"><dl class="metrics" id="pfMetrics"></dl>
-      <p class="perp-note mt-s">${icon('info', 'ic-sm')} Simulated at the exchange's mark price${i.sym === 'XAUUSD' ? ' for a token backed by one troy ounce of gold' : ''}: Bybit, or Delta India if Bybit is down. Funding payments, fees and automatic liquidation are not modelled.</p>
+      <p class="perp-note mt-s">${icon('info', 'ic-sm')} Simulated at the exchange's mark price${i.sym === 'XAUUSD' ? ' for a token backed by one troy ounce of gold' : ''}: Bybit, or Delta India if Bybit is down. Funding payments and automatic liquidation are not modelled.</p>
     </section>`;
 }
 
@@ -158,6 +159,7 @@ export function loadPreset(id) {
     exp: e.code, expLabel: e.label, expTs: e.ts,
   }));
   basketChanged();
+  if (window.matchMedia('(max-width: 860px)').matches) return;    // phones: the bar at the bottom already shows the legs
   const name = PRESETS.flatMap(([, l]) => l).find(([k]) => k === id)[1];
   toast(`${name} loaded for the ${shortDate(e.code)} expiry. Adjust strikes or lots, then place it.`, { kind: 'info' });
 }
@@ -284,19 +286,19 @@ export function updateTicket() {
   let block = null;
   if (expired) block = 'A leg is on an expiry that has closed. Remove it to continue.';
   else if (chk.missing) block = 'Waiting for prices…';
-  else if (orderType === 'MKT' && !chk.ok) block = `Not enough virtual funds: about ${money(chk.cost + chk.marginAdd, dk)} needed (premium plus margin), ${money(chk.available, dk)} available.`;
+  else if (orderType === 'MKT' && !chk.ok) block = `Not enough virtual funds: about ${money(chk.cost + chk.fees + chk.marginAdd, dk)} needed (premium, charges and margin), ${money(chk.available, dk)} available.`;
   else if (orderType === 'LMT' && legs.some(l => !(l.limit > 0))) block = 'Enter a limit price for each leg.';
   msg.textContent = block && block !== 'Waiting for prices…' ? block : '';
   $('#tkAfter').textContent = orderType === 'MKT' && !chk.missing ? money(chk.after, dk) : '—';
-  $('#tkAfterWrap').title = orderType === 'LMT' ? 'Funds are checked when each limit order fills' : 'Cash after premium, less estimated margin';
+  $('#tkAfterWrap').title = orderType === 'LMT' ? 'Funds are checked when each limit order fills' : 'Cash after premium and charges, less estimated margin';
   place.disabled = !!block;
   const multi = legs.length > 1;
   place.className = 'btn btn-lg ' + (multi ? 'btn-primary' : legs[0].s > 0 ? 'btn-buy' : 'btn-sell');
   place.textContent = multi ? `Review ${legs.length}-leg ${orderType === 'LMT' ? 'limit ' : ''}order`
     : `${legs[0].s > 0 ? 'Buy' : 'Sell'} ${legs[0].lots} lot${legs[0].lots > 1 ? 's' : ''} · ${strike(legs[0].K)} ${cpLabel(legs[0].c)}${orderType === 'LMT' ? ' (limit)' : ''}`;
   $('#tkAssume span').textContent = orderType === 'MKT'
-    ? 'Market orders fill at the quoted ask (buy) or bid (sell), or at the mark when the exchange has no quote. Margin is a SPAN-like estimate.'
-    : 'Each leg rests as its own limit order and fills when its mark reaches your price, so legs can fill at different times.';
+    ? `Market orders fill at the quoted ask (buy) or bid (sell). With no quote they fill at the mark${costsOn(dk) ? ' plus 0.5% assumed slippage' : ''}. Margin is a SPAN-like estimate.`
+    : `Each leg rests on the server as its own order and fills when the market reaches your price, even with the app closed${dk === 'IN' ? ' (NSE and BSE: in market hours)' : ''}. Legs can fill at different times.`;
   renderMetrics(legs, chk, dk);
   renderPayoff(legs, chk, dk);
   renderTicketBar(chk);
@@ -326,7 +328,7 @@ function analysis(legs, chk, dk) {
     const q = quote(l.u, l.K, l.c, l.exp);
     return { c: l.c, K: l.K, q: legQty(l), e: chk.fills[i].px, expTs: l.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(l.u, l.exp) };
   });
-  return analyzePayoff(pl, S0, dk);
+  return analyzePayoff(pl, S0, dk, chk.fees);
 }
 
 function renderMetrics(legs, chk, dk) {
@@ -340,10 +342,12 @@ function renderMetrics(legs, chk, dk) {
   const lossNote = a && a.unlimitedLoss ? `<small>Loss keeps growing if ${esc(u)} rises (net short calls)</small>`
     : a && a.lossToZero && a.maxLoss < 0 ? `<small>Reached only if ${esc(u)} falls to zero</small>` : '';
   const pop = a ? popOf(legs, a, dk) : null;
-  const need = cost == null ? null : Math.max(0, cost + chk.marginAdd);
+  const need = cost == null ? null : Math.max(0, cost + chk.fees + chk.marginAdd);
+  const out = cost == null || !costsOn(dk) ? null : legs.reduce((t, l, i) => t + orderFee(dk, l.u, l.c, -legQty(l), chk.fills[i].px, S.spot[u]), 0);
   $('#tkPlain').textContent = a ? plainWords(a, dk) : '';
   box.innerHTML = `
-    <div class="wide"><dt title="Virtual cash this order uses: net premium plus the margin it adds">Capital needed</dt><dd>${money(need, dk)}${need == null ? '' : ` <small>${cost > 0 ? `premium ${money(cost, dk)}` : `credit ${money(-cost, dk)} received`}${chk.marginAdd > 0 ? `, margin ${money(chk.marginAdd, dk)}` : ''}</small>`}</dd></div>
+    <div class="wide"><dt title="Virtual cash this order uses: net premium plus the margin it adds">Capital needed</dt><dd>${money(need, dk)}${need == null ? '' : ` <small>${cost > 0 ? `premium ${money(cost, dk)}` : `credit ${money(-cost, dk)} received`}${chk.marginAdd > 0 ? `, margin ${money(chk.marginAdd, dk)}` : ''}${chk.fees > 0 ? `, charges ${money(chk.fees, dk, { dp: 2 })}` : ''}</small>`}</dd></div>
+    ${out == null ? '' : `<div class="wide"><dt title="${dk === 'IN' ? 'Brokerage, STT, exchange and SEBI charges, stamp duty and GST, at typical retail rates' : 'Exchange trading fees at standard retail rates'}">Charges (est.)</dt><dd>${money(chk.fees, dk, { dp: 2 })} <small>to enter, about ${money(out, dk, { dp: 2 })} to exit at the same price</small></dd></div>`}
     <div class="wide"><dt title="Estimated chance of ending with any profit at expiry, if ${esc(u)} moves as much as its at-the-money implied volatility suggests. It says nothing about how large the profit or loss is.">Probability of profit (est.)</dt>
       <dd>${pop == null ? '—' : `${pop > 0.99 ? 'Over 99' : pop < 0.01 ? 'Under 1' : Math.round(pop * 100)}% <small>of any profit at ${new Set(legs.map(l => l.expTs)).size > 1 ? 'the nearest ' : ''}expiry</small>`}</dd></div>
     <div><dt>Net premium</dt><dd>${cost == null ? '—' : `${money(Math.abs(cost), dk)} <small>${cost > 0 ? 'debit' : cost < 0 ? 'credit' : ''}</small>`}</dd></div>
@@ -450,21 +454,21 @@ function updatePerp() {
   const entry = type === 'LMT' && limit > 0 ? limit : mark;
   const notional = entry ? n * lot * entry : null, im = notional ? notional / lev : null;
   const move = 100 / lev, adverse = entry ? entry * (1 - perpSide * move / 100) : null;
-  const avail = s.cash - margin(s.pos);
+  const avail = s.cash - margin(s.pos), fee = entry ? orderFee(dk, u, 'F', perpSide * n * lot, entry, null, type === 'LMT') : null;
   $('#pfMetrics').innerHTML = `
     <div><dt>Mark price</dt><dd>${mark ? px(mark, dk) : '—'} <small>${info && info.src === 'spot' ? 'spot (perp unavailable)' : esc(S.perpVenue[u] || '')}</small></dd></div>
     <div><dt>Notional</dt><dd>${money(notional, dk)}</dd></div>
     <div><dt title="Notional divided by leverage">Initial margin (est.)</dt><dd>${money(im, dk)}</dd></div>
-    <div><dt>Available</dt><dd>${money(avail, dk)}</dd></div>
+    <div><dt title="Exchange fee for this order; closing costs about the same">Charges (est.)</dt><dd>${money(fee, dk)}</dd></div>
     <div class="wide"><dt title="Price move against the position that would use up the initial margin">Margin used up at (est.)</dt>
       <dd>${adverse ? `${px(adverse, dk)} <small>a ${move.toFixed(1)}% move ${perpSide > 0 ? 'down' : 'up'}; Paper Desk does not auto-liquidate</small>` : '—'}</dd></div>`;
   $('#tkAvail').textContent = money(avail, dk);
-  $('#tkAfter').textContent = im != null ? money(avail - im, dk) : '—';
+  $('#tkAfter').textContent = im != null ? money(avail - im - fee, dk) : '—';
   const place = $('#tkPlace'), msg = $('#tkMsg');
   let block = null;
   if (!mark) block = 'Waiting for the perpetual price…';
   else if (type === 'LMT' && !(limit > 0)) block = 'Enter a limit price.';
-  else if (type === 'MKT' && im > avail) block = `Not enough virtual funds for ${money(im, dk)} of margin.`;
+  else if (type === 'MKT' && im + fee > avail) block = `Not enough virtual funds for ${money(im + fee, dk)} of margin and charges.`;
   msg.textContent = block && !block.startsWith('Waiting') ? block : '';
   place.disabled = !!block;
   place.className = 'btn btn-lg ' + (perpSide > 0 ? 'btn-buy' : 'btn-sell');
@@ -535,9 +539,9 @@ async function submit(btn) {
       toast(r.message, { kind: r.ok ? 'success' : 'warn' });
       return;
     }
-    const legs = S.basket.slice();
+    const legs = S.basket.slice(), type = orderType, pop = lastAnalysis ? popOf(legs, lastAnalysis, curDesk()) : null;
     if (legs.length > 1 && !(await reviewOrder(legs))) return;
-    const r = placeOptions(legs, { type: orderType });
+    const r = placeOptions(legs, { type, pop });
     if (r.ok) { S.basket = []; basketChanged(); }
     toast(r.message, { kind: r.ok ? 'success' : 'warn' });
   } finally {
@@ -550,11 +554,12 @@ function reviewOrder(legs) {
   const dk = curDesk(), chk = orderCheck(legs), lmt = orderType === 'LMT';
   const rows = legs.map((l, i) => `<tr><td class="l"><span class="tag-side ${l.s > 0 ? 'buy' : 'sell'}">${l.s > 0 ? 'BUY' : 'SELL'}</span></td>
     <td class="l">${esc(contract(l))} <span class="pill">${esc(shortDate(l.exp))}</span></td><td>${l.lots} × ${qty(lotOf(l.u), dk)}</td>
-    <td>${lmt ? px(l.limit, dk) : chk.fills[i] ? px(chk.fills[i].px, dk) : '—'}</td><td class="l faint">${lmt ? 'limit' : chk.fills[i] ? esc(chk.fills[i].basis) : ''}</td></tr>`).join('');
+    <td>${lmt ? px(l.limit, dk) : chk.fills[i] ? px(chk.fills[i].px, dk) : '—'}</td><td class="l faint basis">${lmt ? 'limit' : chk.fills[i] ? esc(chk.fills[i].basis) : ''}</td></tr>`).join('');
   const body = `<p>${lmt ? 'Each leg will rest as a separate limit order' : 'All legs fill now at the estimated prices below'} on the <b>${DESKS[dk].name}</b>. This is a paper order: no real order is sent.</p>
-    <table class="tbl"><thead><tr><th class="l">Side</th><th class="l">Contract</th><th>Lots × size</th><th>${lmt ? 'Limit' : 'Est. price'}</th><th class="l">Basis</th></tr></thead><tbody>${rows}</tbody></table>
+    <table class="tbl review"><thead><tr><th class="l">Side</th><th class="l">Contract</th><th>Lots × size</th><th>${lmt ? 'Limit' : 'Est. price'}</th><th class="l basis">Basis</th></tr></thead><tbody>${rows}</tbody></table>
     ${lmt ? '' : `<dl class="kv mt">
       <dt>Net premium</dt><dd>${money(Math.abs(chk.cost), dk)} ${chk.cost > 0 ? 'debit' : 'credit'}</dd>
+      ${chk.fees > 0 ? `<dt>Charges (est.)</dt><dd>${money(chk.fees, dk, { dp: 2 })}</dd>` : ''}
       <dt>Margin (est.)</dt><dd>${money(chk.marginAdd, dk)}</dd>
       <dt>Available after</dt><dd>${money(chk.after, dk)}</dd></dl>`}`;
   return dialog({ title: `Review ${legs.length}-leg order`, body, confirm: lmt ? `Place ${legs.length} limit orders` : `Place ${legs.length}-leg order`, wide: true });

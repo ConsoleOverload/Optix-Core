@@ -3,6 +3,7 @@ import { S } from './state.js';
 import { save } from './persist.js';
 import { clearJournal } from './trade.js';
 import { dialog, toast } from './ui.js';
+import { openReview } from './coach.js';
 import { $, esc, icon, money, px, qty, tone, contract, shortDate, duration, localDateTime, DESKS, cpLabel, strike, safeCell, toCsv } from './util.js';
 
 export const KIND_NAMES = {
@@ -25,6 +26,7 @@ const F = { q: '', u: '', outcome: '', kind: '', ctype: '', from: '', to: '' };
 let sort = { key: 't1', dir: 'desc' };
 let limit = 100;
 let bound = false;
+let showFilters = false;      // phones only: filters start folded away
 
 function filtered(dk) {
   const j = S.pf[dk].journal;
@@ -58,8 +60,9 @@ export function renderJournal() {
       <p>Every closed trade on the ${DESKS[dk].name}: manual exits, stop-losses, targets and expiry settlements. Times are in your local time zone.</p></div>
       <div class="view-tools"><div class="seg" role="group" aria-label="Desk">${['IN', 'GL'].map(d => `<button type="button" data-desk="${d}" aria-pressed="${d === dk}">${DESKS[d].name}</button>`).join('')}</div></div></div>
     <section class="panel" aria-label="Trade journal">
-      <form class="toolbar" id="jnFilters" role="search" aria-label="Filter the journal">
+      <form class="toolbar ${showFilters ? 'open' : ''}" id="jnFilters" role="search" aria-label="Filter the journal">
         <label class="field search">Search<span class="search-wrap">${icon('search')}<input class="input" type="search" name="q" value="${esc(F.q)}" placeholder="Contract, note or exit type" data-focus="jq"></span></label>
+        <button type="button" class="btn btn-secondary phone-only" id="jnMoreF" aria-expanded="${showFilters}" aria-controls="jnFilters">${icon('sliders', 'ic-sm')}Filters${Object.entries(F).filter(([k, v]) => k !== 'q' && v).length ? ' on' : ''}</button>
         <label class="field">Instrument<select class="select" name="u"><option value="">All</option>${unds.map(u => `<option ${u === F.u ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label>
         <label class="field">Outcome<select class="select" name="outcome">${[['', 'All'], ['win', 'Gains'], ['loss', 'Losses'], ['flat', 'Break-even']].map(([v, l]) => `<option value="${v}" ${v === F.outcome ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         <label class="field">Exit type<select class="select" name="kind"><option value="">All</option>${Object.entries(KIND_NAMES).map(([v, l]) => `<option value="${v}" ${v === F.kind ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -105,21 +108,22 @@ function renderRows() {
     return;
   }
   const shown = rows.slice(0, limit);
-  box.innerHTML = `<div class="ws-body free"><table class="tbl"><caption class="sr-only">Closed trades on the ${DESKS[dk].name}</caption><thead><tr>
+  box.innerHTML = `<div class="ws-body free"><table class="tbl cards"><caption class="sr-only">Closed trades on the ${DESKS[dk].name}</caption><thead><tr>
       ${th('t1', 'Closed', 'l')}${th('contract', 'Contract', 'l')}<th class="c" scope="col">Side</th><th scope="col">Qty</th>
-      <th scope="col">Entry</th><th scope="col">Exit</th>${th('pl', 'P&amp;L')}${th('held', 'Held')}
-      <th class="l" scope="col">How it ended</th><th class="l" scope="col">Your note</th></tr></thead><tbody>
+      <th scope="col">Entry</th><th scope="col">Exit</th><th scope="col" title="Brokerage, taxes and exchange fees, already taken off the P&amp;L">Charges</th>${th('pl', 'P&amp;L')}${th('held', 'Held')}
+      <th class="l" scope="col">How it ended</th><th class="l" scope="col">Your note</th><th scope="col"><span class="sr-only">Review</span></th></tr></thead><tbody>
     ${shown.map(({ x, idx }) => {
       const kind = classify(x), why = String(x.n || '');
-      return `<tr><td class="l">${esc(localDateTime(x.t1))}</td>
-        <td class="l"><div class="contract"><b>${esc(contract(x))}</b>${x.c === 'F' ? '<span class="pill">Perp</span>' : x.exp ? `<span class="pill">${esc(shortDate(x.exp))}</span>` : ''}</div></td>
-        <td class="c"><span class="tag-side ${x.q > 0 ? 'buy' : 'sell'}">${x.q > 0 ? 'BUY' : 'SELL'}</span></td>
-        <td>${qty(x.q, dk)}</td><td>${px(x.e, dk)}</td><td>${px(x.x, dk)}</td>
-        <td class="${tone(x.pl)}">${money(x.pl, dk, { sign: true })}</td><td>${x.t0 ? duration(x.t1 - x.t0) : '—'}</td>
-        <td class="l"><span class="badge ${kind.startsWith('expired') ? 'brass' : kind === 'stop' ? 'neg' : kind === 'target' ? 'pos' : ''}">${KIND_NAMES[kind]}</span>
+      return `<tr><td class="l" data-l="Closed">${esc(localDateTime(x.t1))}</td>
+        <td class="l title"><div class="contract"><b>${esc(contract(x))}</b>${x.c === 'F' ? '<span class="pill">Perp</span>' : x.exp ? `<span class="pill">${esc(shortDate(x.exp))}</span>` : ''}</div></td>
+        <td class="c" data-l="Side"><span class="tag-side ${x.q > 0 ? 'buy' : 'sell'}">${x.q > 0 ? 'BUY' : 'SELL'}</span></td>
+        <td data-l="Qty">${qty(x.q, dk)}</td><td data-l="Entry">${px(x.e, dk)}</td><td data-l="Exit">${px(x.x, dk)}</td>
+        <td data-l="Charges">${x.fee ? money(x.fee, dk, { dp: 2 }) : '—'}</td><td data-l="P&amp;L" class="${tone(x.pl)}">${money(x.pl, dk, { sign: true })}</td><td data-l="Held">${x.t0 ? duration(x.t1 - x.t0) : '—'}</td>
+        <td class="l wide" data-l="How it ended"><span class="badge ${kind.startsWith('expired') ? 'brass' : kind === 'stop' ? 'neg' : kind === 'target' ? 'pos' : ''}">${KIND_NAMES[kind]}</span>
           ${why && !/^(manual exit|exit all)$/i.test(why) ? `<span class="sub-line" title="${esc(why)}">${esc(why.length > 70 ? why.slice(0, 68) + '…' : why)}</span>` : ''}</td>
-        <td class="l"><label class="sr-only" for="jn-${idx}">Note for ${esc(contract(x))}</label>
-          <input class="input sm note-in" id="jn-${idx}" data-jnote="${idx}" maxlength="200" value="${esc(x.note || '')}" placeholder="Add a note"></td></tr>`;
+        <td class="l wide" data-l="Note"><label class="sr-only" for="jn-${idx}">Note for ${esc(contract(x))}</label>
+          <input class="input sm note-in" id="jn-${idx}" data-jnote="${idx}" maxlength="200" value="${esc(x.note || '')}" placeholder="Add a note"></td>
+        <td class="act"><button type="button" class="btn btn-secondary btn-sm" data-jreview="${idx}" aria-label="Review ${esc(contract(x))}">Review</button></td></tr>`;
     }).join('')}</tbody></table></div>
     ${rows.length > limit ? `<div class="more-row"><button type="button" class="btn btn-secondary btn-sm" id="jnMore">Show ${Math.min(100, rows.length - limit)} more (${rows.length - limit} hidden)</button></div>` : ''}`;
 }
@@ -128,11 +132,16 @@ function onClick(e) {
   const t = e.target.closest('button');
   if (!t) return;
   const dk = S.viewDesk;
-  if (t.dataset.jsort) {
+  if (t.id === 'jnMoreF') {
+    showFilters = !showFilters;
+    $('#jnFilters').classList.toggle('open', showFilters);
+    t.setAttribute('aria-expanded', String(showFilters));
+  } else if (t.dataset.jsort) {
     const k = t.dataset.jsort;
     sort = sort.key === k ? { key: k, dir: sort.dir === 'asc' ? 'desc' : 'asc' } : { key: k, dir: k === 'contract' ? 'asc' : 'desc' };
     renderRows();
-  } else if (t.id === 'jnMore') { limit += 100; renderRows(); }
+  } else if (t.dataset.jreview) openReview(dk, S.pf[dk].journal[+t.dataset.jreview]);
+  else if (t.id === 'jnMore') { limit += 100; renderRows(); }
   else if (t.id === 'jnExport') exportRows(dk, filtered(dk).map(r => r.x));
   else if (t.id === 'jnClear') clearFlow(dk);
 }
@@ -190,7 +199,7 @@ async function exportRows(dk, list) {
     'Closed (local time)': localDateTime(x.t1), 'Opened (local time)': x.t0 ? localDateTime(x.t0) : '', Desk: D.name, Currency: D.code,
     Underlying: x.u, Contract: contract(x), Type: cpLabel(x.c), Strike: x.c === 'F' ? '' : strike(x.K),
     Expiry: x.c === 'F' ? 'Perpetual' : (x.exp || x.expLabel || ''), Side: x.q > 0 ? 'BUY' : 'SELL', Quantity: Math.abs(x.q),
-    'Entry price': +(+x.e).toFixed(6), 'Exit price': +(+x.x).toFixed(6), [`P&L (${D.code})`]: +(+x.pl).toFixed(2),
+    'Entry price': +(+x.e).toFixed(6), 'Exit price': +(+x.x).toFixed(6), [`P&L (${D.code})`]: +(+x.pl).toFixed(2), [`Charges (${D.code})`]: +(+x.fee || 0).toFixed(2),
     'Held (hours)': x.t0 ? +((x.t1 - x.t0) / 36e5).toFixed(2) : '', 'Exit type': KIND_NAMES[classify(x)], 'Exit details': x.n || '', Note: x.note || '',
   }));
   const day = new Date().toISOString().slice(0, 10);

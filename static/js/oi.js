@@ -54,7 +54,7 @@ export function renderOi(ch, rows) {
     <div class="oi-head"><div class="legend"><span><i class="lg-call"></i>Calls</span><span><i class="lg-put"></i>Puts</span></div>
       ${hasChg ? `<div class="seg" role="group" aria-label="Open interest shown"><button type="button" data-oi="total" aria-pressed="${!change}">Total</button><button type="button" data-oi="change" aria-pressed="${change}">Day change</button></div>` : ''}</div>
     <div class="chart-box" id="oiChart" aria-describedby="oiRead"></div>
-    <div class="chart-readout" id="oiRead">Hover or use the arrow keys on the chart to read values.</div>
+    <div class="chart-readout" id="oiRead">Touch, hover or use the arrow keys on the chart to read values.</div>
     <p class="oi-note">Ratio, max pain and totals cover all ${o.strikes} listed strikes of this expiry; the chart shows the ${rows.length} nearest. Open interest is in contracts, from ${esc(ch.venue || 'the exchange')}, as of ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}. These are common reference points, not forecasts.</p>`;
   const ks = rows.map(r => r.k), f = change ? 'oi_chg' : 'oi';
   pairedColumnChart($('#oiChart'), {

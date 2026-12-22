@@ -2,6 +2,7 @@
 // estimated fills, SPAN-like margin estimates, desk metrics and strategy payoff analysis.
 import { S, deskOf, getPref } from './state.js';
 import { serverNow } from './api.js';
+import { costsOn, slippage } from './costs.js';
 
 export const YEAR_MS = 365 * 864e5;
 export const RATE = { IN: 0.065, GL: 0 };   // same risk-free rates the server's model uses
@@ -70,7 +71,8 @@ export function greeksOf(p) {
   return { ...bs(Sx, p.K, p.c, (ts - serverNow()) / YEAR_MS, atmIv(p.u, p.exp), RATE[deskOf(p.u)]), src: 'model' };
 }
 
-/** Estimated fill for a market order: buys at the ask, sells at the bid, else the mark. */
+/** Estimated fill for a market order: buys at the ask, sells at the bid. Without a quote: the mark, plus
+ *  (or less) the assumed slippage when charges are included. */
 export function estFill(u, K, c, exp, expTs, side) {
   const q = quote(u, K, c, exp);
   if (q) {
@@ -79,7 +81,8 @@ export function estFill(u, K, c, exp, expTs, side) {
   }
   const info = priceInfo(u, K, c, exp, expTs);
   if (!info) return null;
-  return { px: info.v, basis: info.src === 'model' ? 'model' : 'mark' };
+  const slip = c !== 'F' && costsOn(deskOf(u)) ? 1 + side * slippage() : 1;
+  return { px: info.v * slip, basis: info.src === 'model' ? 'model' : 'mark' };
 }
 
 export const levOf = p => p.lev || +(getPref('lev', '5') || 5);
@@ -114,7 +117,7 @@ export function deskMetrics(dk) {
     const m = price(p.u, p.K, p.c, p.exp, p.expTs);
     if (m == null) known = false;
     const mk = m ?? p.e;
-    upl += (mk - p.e) * p.q;
+    upl += (mk - p.e) * p.q - (p.fee || 0);        // charges paid to open are part of the result
     if (p.c === 'F') perpUpl += (mk - p.e) * p.q; else optValue += p.q * mk;
   }
   const eq = s.cash + optValue + perpUpl;
@@ -128,9 +131,10 @@ export function deskMetrics(dk) {
 /**
  * Payoff of a set of legs on one underlying.
  * legs: [{c, K, q (signed units), e (entry price), expTs, iv}] ; perps: {c:'F', q, e}
+ * fees: charges already paid or due on entry, taken off every result.
  * "At expiry" = the nearest option expiry; legs expiring later are valued with Black-Scholes then.
  */
-export function analyzePayoff(legs, S0, dk) {
+export function analyzePayoff(legs, S0, dk, fees = 0) {
   const now = serverNow(), r = RATE[dk] || 0;
   const opts = legs.filter(l => l.c !== 'F');
   const horizon = opts.length ? Math.min(...opts.map(l => l.expTs)) : now;
@@ -138,16 +142,16 @@ export function analyzePayoff(legs, S0, dk) {
     if (l.c === 'F') return a + l.q * (x - l.e);
     if (l.expTs <= horizon + 1000) return a + l.q * (intr(x, l.K, l.c) - l.e);
     return a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - horizon) / YEAR_MS, l.iv, r).price - l.e);
-  }, 0);
+  }, -fees);
   const today = x => legs.reduce((a, l) => (l.c === 'F' ? a + l.q * (x - l.e)
-    : a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - now) / YEAR_MS, l.iv, r).price - l.e)), 0);
+    : a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - now) / YEAR_MS, l.iv, r).price - l.e)), -fees);
 
   /** Model P&L with the underlying at x, at time ts, with every leg's IV moved by ivPts volatility points. */
   const pnlAt = (x, ts, ivPts = 0) => legs.reduce((a, l) => {
     if (l.c === 'F') return a + l.q * (x - l.e);
     if (l.expTs <= ts + 1000) return a + l.q * (intr(x, l.K, l.c) - l.e);
     return a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - ts) / YEAR_MS, Math.max(0.01, l.iv + ivPts / 100), r).price - l.e);
-  }, 0);
+  }, -fees);
 
   const ks = opts.map(l => l.K);
   const hi = Math.max(S0, ...ks) * 3;

@@ -1,7 +1,8 @@
 """Paper portfolio state per user per desk, with server-side expiry settlement.
 
-The browser runs the order ticket (market/limit fills, SL/TP) and saves the whole desk state.
-The server is the authority on expiry: each option's expiry timestamp is derived here from its
+The browser runs the order ticket (market orders and manual exits) and saves the desk. Stop-losses,
+targets, limit orders and alerts are the server's job (engine.py). The server is also the authority
+on expiry: each option's expiry timestamp is derived here from its
 expiry code (15:30 IST for NSE/BSE, 08:00 UTC for crypto and gold), never taken from the browser's
 clock, and any option whose expiry has passed on the server clock is settled
 at intrinsic value against the underlying's price at that timestamp (cached per contract in
@@ -14,18 +15,19 @@ Settlement prices need network calls, so they are looked up before the lock is t
 provider can never hold up anybody's saves. The locks live in this process, so run one worker.
 """
 import datetime as dt
+import json
 import logging
 import math
 import threading
 from typing import Callable, List, Optional, Tuple
 
-from . import bs, config, db, expiry, market
+from . import bs, config, costs, db, expiry, market
 from .instruments import resolve
 
 log = logging.getLogger("paperdesk.portfolio")
 
 DESKS = ("IN", "GL")
-MAX_POS, MAX_ORDERS, MAX_JOURNAL, MAX_NOTICES, MAX_EQUITY = 500, 500, 5000, 50, 3000
+MAX_POS, MAX_ORDERS, MAX_JOURNAL, MAX_NOTICES, MAX_EQUITY, MAX_ALERTS = 500, 500, 5000, 50, 3000, 50
 
 
 class StateError(ValueError):
@@ -51,13 +53,14 @@ def _lock(user_id: int, desk: str) -> threading.Lock:
 def fresh_state(desk: str) -> dict:
     cap = config.START_CAPITAL[desk]
     return {"cash": cap, "start": cap, "real": 0.0, "pos": [], "pendingOrders": [], "journal": [],
-            "uid": 0, "notices": [], "equity": [], "rev": 0}
+            "uid": 0, "notices": [], "equity": [], "alerts": [], "costs": True, "rev": 0}
 
 
 MAX_NUM = 1e15                 # far beyond any paper balance; keeps every sum finite
 MAX_TS = 8_640_000_000_000_000  # largest time a JavaScript Date can hold
 MAX_INT = 2 ** 53 - 1
 FILLS = {"ask", "bid", "mark", "model", "limit"}
+NOTICE_KINDS = {"settled", "cancelled", "stop", "target", "filled", "rejected", "alert"}
 EXIT_KINDS = {"manual", "exit_all", "stop", "target", "expired_itm", "expired_otm"}
 
 
@@ -153,12 +156,26 @@ def _contract(raw: dict, desk: str) -> dict:
     return out
 
 
+def _entry_facts(raw: dict, out: dict, fields=("fee", "s0", "iv0", "g", "pop")) -> None:
+    """Optional facts recorded when a trade opens or closes, used for charges and the trade coach:
+    fee paid, underlying price (s0, s1), implied volatility in % (iv0, iv1), order group and the
+    probability of profit shown at entry."""
+    for f in fields:
+        if raw.get(f) is None:
+            continue
+        if f == "g":
+            out[f] = _int(raw[f], "group")
+        else:
+            out[f] = _num(raw[f], f, 0, 1 if f == "pop" else MAX_NUM)
+
+
 def _position(raw: dict, desk: str) -> dict:
     out = _contract(raw, desk)
     out["e"] = _num(raw.get("e"), "entry price", 0)
     out["sl"], out["tp"] = _level(raw.get("sl"), "stop-loss"), _level(raw.get("tp"), "target")
     if raw.get("fill") in FILLS:
         out["fill"] = raw["fill"]
+    _entry_facts(raw, out)
     return out
 
 
@@ -168,6 +185,25 @@ def _order(raw: dict, desk: str) -> dict:
     if out["targetPx"] is None:
         raise StateError("limit price must be positive")
     out["type"] = "LIMIT"
+    _entry_facts(raw, out, ("g", "pop"))
+    return out
+
+
+def _alert(raw: dict, desk: str) -> dict:
+    """{id, kind, op, level, t} plus u for alerts on an instrument. Kinds: spot = its price, iv = its
+    at-the-money implied volatility in %, upl = the desk's open P&L."""
+    kind, op = raw.get("kind"), raw.get("op")
+    if kind not in ("spot", "iv", "upl") or op not in ("ge", "le"):
+        raise StateError("unknown alert type")
+    out = {"id": _int(raw.get("id"), "id"), "kind": kind, "op": op, "t": _int(raw.get("t"), "time", MAX_TS),
+           "level": _num(raw.get("level"), "alert level")}
+    if kind != "upl":
+        inst = resolve(str(raw.get("u", ""))[:32])
+        if not inst or inst.desk != desk:
+            raise StateError("that alert is for an instrument on the other desk")
+        if out["level"] <= 0:
+            raise StateError("alert level must be positive")
+        out["u"] = inst.sym
     return out
 
 
@@ -189,6 +225,7 @@ def _journal_entry(raw: dict, desk: str) -> dict:
         out["note"] = _text(raw["note"], 200)
     if raw.get("lev") is not None:
         out["lev"] = _num(raw["lev"], "leverage", 1, 1000)
+    _entry_facts(raw, out, ("fee", "s0", "iv0", "s1", "iv1", "g", "pop"))
     if raw.get("settled"):
         out["settled"] = True
         if raw.get("settleSpot") is not None:
@@ -197,8 +234,13 @@ def _journal_entry(raw: dict, desk: str) -> dict:
 
 
 def _notice_entry(raw: dict, _desk: str) -> dict:
-    kind = raw.get("kind") if raw.get("kind") in ("settled", "cancelled") else "info"
-    return {"kind": kind, "text": _text(raw.get("text"), 300), "ts": _int(raw.get("ts"), "time", MAX_TS)}
+    kind = raw.get("kind") if raw.get("kind") in NOTICE_KINDS else "info"
+    out = {"kind": kind, "text": _text(raw.get("text"), 300), "ts": _int(raw.get("ts"), "time", MAX_TS)}
+    if raw.get("pl") is not None:
+        out["pl"] = _num(raw["pl"], "pl")
+    if raw.get("ref") is not None:
+        out["ref"] = _int(raw["ref"], "ref")
+    return out
 
 
 def _equity_points(raw) -> list:
@@ -235,12 +277,14 @@ def validate(desk: str, state: dict) -> dict:
     out["uid"] = _int(state.get("uid"), "uid")
     out["rev"] = _int(state.get("rev"), "rev")
     for key, cap, build in (("pos", MAX_POS, _position), ("pendingOrders", MAX_ORDERS, _order),
-                            ("journal", MAX_JOURNAL, _journal_entry), ("notices", MAX_NOTICES, _notice_entry)):
+                            ("journal", MAX_JOURNAL, _journal_entry), ("notices", MAX_NOTICES, _notice_entry),
+                            ("alerts", MAX_ALERTS, _alert)):
         val = state.get(key, [])
         if not isinstance(val, list):
             raise StateError(f"{key} must be a list")
         out[key] = [build(v, desk) for v in val[-cap:] if isinstance(v, dict)]
     out["equity"] = _equity_points(state.get("equity"))
+    out["costs"] = state.get("costs") is not False
     return out
 
 
@@ -251,12 +295,35 @@ def next_expiry(desk: str, state: dict) -> int:
     return min((t for t in ts if t is not None), default=db.NEVER)
 
 
+def _watch(state: dict) -> str:
+    from . import engine   # engine imports this module
+    w = engine.watch(state)
+    return json.dumps(w, separators=(",", ":"), allow_nan=False) if w else ""
+
+
 def _store(user_id: int, desk: str, state: dict) -> None:
-    db.put_portfolio(user_id, desk, state, next_expiry(desk, state))
+    db.put_portfolio(user_id, desk, state, next_expiry(desk, state), _watch(state))
 
 
-def _notice(state: dict, kind: str, text: str, ts: int) -> None:
-    state["notices"] = (state.get("notices") or [])[-(MAX_NOTICES - 1):] + [{"kind": kind, "text": text, "ts": ts}]
+def notice(state: dict, kind: str, text: str, ts: int, **more) -> None:
+    old = state.get("notices") or []
+    ts = max(ts, old[-1]["ts"] + 1) if old else ts    # strictly rising: the browser shows what is newer than it has seen
+    state["notices"] = (state.get("notices") or [])[-(MAX_NOTICES - 1):] + [{"kind": kind, "text": text, "ts": ts, **more}]
+
+
+def update(user_id: int, desk: str, change: Callable) -> List[dict]:
+    """Apply `change(state) -> events` to a stored desk under its lock. Saved only if it did something."""
+    with _lock(user_id, desk):
+        st = db.get_portfolio(user_id, desk)
+        if st is None:
+            return []
+        for k, v in fresh_state(desk).items():   # fields an older version did not store
+            st.setdefault(k, v)
+        events = change(st)
+        if events:
+            st["rev"] = int(st.get("rev", 0)) + 1
+            _store(user_id, desk, st)
+        return events
 
 
 def _due(desk: str, state: Optional[dict], now: int) -> set:
@@ -302,8 +369,10 @@ def settle(desk: str, state: dict, now: int = None, price: Callable = None) -> T
         S, src = sp
         K, cp, q, e = float(p["K"]), p["c"], float(p["q"]), float(p["e"])
         x = bs.intrinsic(S, K, cp)
-        pl = (x - e) * q
-        state["cash"] = state.get("cash", 0) + q * x
+        fee = costs.expiry_fee(desk, p["u"], q, x, S, str(p.get("exp") or "")) if state.get("costs", True) else 0.0
+        paid = float(p.get("fee") or 0) + fee
+        pl = (x - e) * q - paid
+        state["cash"] = state.get("cash", 0) + q * x - fee
         state["real"] = state.get("real", 0) + pl
         label = f"{p['u']} {K:g} {'CE' if cp == 'C' else 'PE'}"
         exp_label = p.get("expLabel") or p.get("exp") or ""
@@ -312,10 +381,11 @@ def settle(desk: str, state: dict, now: int = None, price: Callable = None) -> T
         state.setdefault("journal", []).append({
             "id": p.get("id"), "u": p["u"], "K": K, "c": cp, "q": q, "e": e, "x": x, "pl": pl,
             "t0": p.get("t", 0), "t1": ts, "n": note, "exp": p.get("exp", ""), "expLabel": exp_label,
-            "settled": True, "settleSpot": S,
+            "settled": True, "settleSpot": S, "s1": S, "fee": paid,
+            **{k: p[k] for k in ("s0", "iv0", "g", "pop") if p.get(k) is not None},
         })
         text = f"{label} ({exp_label}) expired: " + (f"ITM, settled at {cur}{x:,.2f}" if x > 0 else "worthless")
-        _notice(state, "settled", text, now)
+        notice(state, "settled", text, now, pl=pl, ref=p.get("id") or 0)
         events.append({"kind": "settled", "text": text, "pl": pl})
     state["pos"] = keep
 
@@ -324,7 +394,7 @@ def settle(desk: str, state: dict, now: int = None, price: Callable = None) -> T
         ts = _contract_ts(o, desk) if o.get("c") in ("C", "P") else None
         if ts is not None and now >= ts:
             text = f"Limit order {o.get('u')} {float(o.get('K', 0)):g} {'CE' if o.get('c') == 'C' else 'PE'} cancelled: contract expired"
-            _notice(state, "cancelled", text, now)
+            notice(state, "cancelled", text, now)
             events.append({"kind": "cancelled", "text": text})
         else:
             orders.append(o)
@@ -359,8 +429,14 @@ def load(user_id: int, desk: str) -> Tuple[dict, List[dict]]:
         return st, []
 
 
-def save(user_id: int, desk: str, incoming: dict) -> Tuple[dict, List[dict]]:
-    """Optimistic concurrency: the client sends the `rev` it last received. If the stored desk
+HISTORY = ("journal", "equity")   # the large, mostly append-only parts of a desk
+
+
+def save(user_id: int, desk: str, incoming: dict, keep: tuple = ()) -> Tuple[dict, List[dict]]:
+    """`keep` names history the client left out because it has not changed since the revision it
+    sends: the stored copy is used, so a small edit does not carry thousands of old trades.
+
+    Optimistic concurrency: the client sends the `rev` it last received. If the stored desk
     has moved on (another window saved, or the server settled an expiry), the save is refused
     with Conflict instead of silently overwriting newer data."""
     st = validate(desk, incoming)
@@ -374,6 +450,8 @@ def save(user_id: int, desk: str, incoming: dict) -> Tuple[dict, List[dict]]:
             if events:
                 _store(user_id, desk, cur)
             raise Conflict(cur)
+        for k in keep:
+            st[k] = (stored or {}).get(k) or []
         st["rev"] = stored_rev + 1
         st, events = settle(desk, st, price=price)
         _store(user_id, desk, st)
@@ -388,15 +466,15 @@ def settle_all() -> int:
             st, events = _settle_stored(user_id, desk, known)
             n += len(events)
             if st is not None and not events:
-                _index(user_id, desk)
+                reindex(user_id, desk)
         except Exception as e:  # one bad portfolio must not stop the loop
             log.warning("settlement failed for user %s desk %s: %s", user_id, desk, e)
     return n
 
 
-def _index(user_id: int, desk: str) -> None:
-    """Fill in next_expiry for a desk stored by an older version."""
+def reindex(user_id: int, desk: str) -> None:
+    """Fill in the index columns of a desk stored by an older version."""
     with _lock(user_id, desk):
         st = db.get_portfolio(user_id, desk)
         if st is not None:
-            db.set_next_expiry(user_id, desk, next_expiry(desk, st))
+            db.set_index(user_id, desk, next_expiry(desk, st), int(st.get("rev") or 0), _watch(st))
