@@ -6,13 +6,19 @@ import { deskMetrics } from './pricing.js';
 import { toast, sound } from './ui.js';
 
 const DESK_IDS = ['IN', 'GL'];
-const timers = {}, pending = {}, retryTimer = {}, busy = {};
-let inflight = 0, lastError = null;
+const timers = {}, pending = {}, retryTimer = {}, running = {}, errors = {};
+let leaving = false;
 
 function status() {
-  const dirty = DESK_IDS.some(d => pending[d]);
-  const state = lastError ? 'error' : (inflight || dirty) ? 'saving' : 'saved';
-  emit('save-status', { state, error: lastError });
+  const error = DESK_IDS.map(d => errors[d]).find(Boolean) || null;
+  const busy = DESK_IDS.some(d => pending[d] || running[d]);
+  emit('save-status', { state: error ? 'error' : busy ? 'saving' : 'saved', error });
+}
+
+/** Use the server's copy of a desk. Ids handed out here since then (legs in the ticket) stay reserved. */
+function adopt(dk, state) {
+  const uid = (S.pf[dk] && S.pf[dk].uid) || 0;
+  S.pf[dk] = { ...state, uid: Math.max(uid, state.uid || 0) };
 }
 
 /** Queue a save of one desk (debounced). */
@@ -23,53 +29,67 @@ export function save(dk) {
   status();
 }
 
-async function doSave(dk) {
-  if (!pending[dk]) return;
-  if (busy[dk]) return;            // one save per desk at a time; the queued change follows
-  busy[dk] = true;
+/** Save a desk now. One save per desk at a time: if one is running, this returns that one. */
+function doSave(dk) {
+  if (running[dk]) return running[dk];
+  if (!pending[dk]) return Promise.resolve();
   pending[dk] = false;
   clearTimeout(retryTimer[dk]);
-  inflight++;
+  running[dk] = sendDesk(dk).finally(() => {
+    running[dk] = null;
+    if (pending[dk] && !errors[dk]) { clearTimeout(timers[dk]); timers[dk] = setTimeout(() => doSave(dk), 50); }
+    status();
+  });
   status();
+  return running[dk];
+}
+
+async function sendDesk(dk) {
   try {
     const d = await api('PUT', '/api/portfolio/' + dk, S.pf[dk]);
-    lastError = null;
-    if (d.events && d.events.length) {
-      S.pf[dk] = d.state;
-      announce(d.events);
-      emit('portfolio', { desk: dk });
-    } else {
-      S.pf[dk].rev = d.state.rev;   // stay in step with the server's revision
-    }
+    errors[dk] = null;
+    const settled = !!(d.events && d.events.length);
+    if (!pending[dk]) adopt(dk, d.state);               // exactly what was stored
+    else if (!settled) S.pf[dk].rev = d.state.rev;      // edited meanwhile: keep the edit, stay in step
+    // edited while the server settled an expiry: the queued save is refused (409) and explained below
+    if (settled) { announce(d.events); emit('portfolio', { desk: dk }); }
   } catch (e) {
     if (e.status === 409 && e.data && e.data.state) {
       // the desk changed elsewhere (another window, or an expiry settlement): adopt the
       // server's version rather than overwrite it, and say so
-      S.pf[dk] = e.data.state;
-      lastError = null;
+      pending[dk] = false;
+      clearTimeout(timers[dk]);
+      adopt(dk, e.data.state);
+      errors[dk] = null;
       toast('This desk was updated in another window or by an expiry settlement, so your latest change was not saved. The current state has been loaded; please check it and repeat the change if needed.', { kind: 'warn', timeout: 14000 });
       emit('portfolio', { desk: dk });
     } else {
       pending[dk] = true;
-      lastError = e.message;
+      errors[dk] = e.message;
       retryTimer[dk] = setTimeout(() => doSave(dk), 5000);   // keep trying in the background
     }
-  } finally {
-    inflight--;
-    busy[dk] = false;
-    if (pending[dk] && !lastError) { clearTimeout(timers[dk]); timers[dk] = setTimeout(() => doSave(dk), 50); }
-    status();
   }
 }
 
+/** Wait until everything is saved, including a save already on its way. Stops at an error. */
 export async function flushSaves() {
-  for (const dk of DESK_IDS) { clearTimeout(timers[dk]); await doSave(dk); }
+  await Promise.all(DESK_IDS.map(async dk => {
+    clearTimeout(timers[dk]);
+    if (running[dk]) await running[dk];
+    while (pending[dk]) {
+      clearTimeout(timers[dk]);
+      await doSave(dk);
+      if (errors[dk]) break;
+    }
+  }));
 }
-export const retrySaves = () => { lastError = null; return flushSaves(); };
-export const hasUnsaved = () => DESK_IDS.some(d => pending[d]);
+export const retrySaves = () => flushSaves();
+export const hasUnsaved = () => DESK_IDS.some(d => pending[d] || running[d]);
 
 /** Best-effort save while the page is closing. */
 export function saveOnUnload() {
+  if (leaving) return;
+  leaving = true;
   for (const dk of DESK_IDS) {
     if (!pending[dk]) continue;
     fetch('/api/portfolio/' + dk, {
@@ -78,9 +98,11 @@ export function saveOnUnload() {
     }).catch(() => {});
   }
 }
+export const isLeaving = () => leaving;
 
 export function applyPortfolios(p) {
-  for (const dk of DESK_IDS) if (p && p[dk]) S.pf[dk] = p[dk];
+  // a desk edited since the request was sent keeps its edit; its own save sorts out any conflict
+  for (const dk of DESK_IDS) if (p && p[dk] && !pending[dk] && !running[dk]) adopt(dk, p[dk]);
   emit('portfolio', {});
 }
 
@@ -100,6 +122,7 @@ export async function requestSettle(force = false) {
   settleBusy = true; lastSettle = serverNow();
   try {
     await flushSaves();
+    if (hasUnsaved()) return;      // the server is unreachable: settle once saving works again
     const d = await api('POST', '/api/portfolio/settle');
     applyPortfolios(d.portfolios);
     announce(d.events || []);
@@ -154,21 +177,28 @@ export function legacyData() {
   }
   return out;
 }
+const hasExpiry = x => x.c === 'F' || /^(\d{4}-\d{2}-\d{2}|\d{6})$/.test(x.exp || '') || x.expTs > 0;
+/** Returns how many positions could not be carried over (no expiry date); their cost is refunded. */
 export async function importLegacy() {
   const L = legacyData();
+  let dropped = 0;
   for (const dk of Object.keys(L)) {
     const d = L[dk], cur = S.pf[dk];
-    const ok = x => S.inst[x.u] && S.inst[x.u].desk === dk;
+    const known = x => S.inst[x.u] && S.inst[x.u].desk === dk;
+    const pos = (d.pos || []).filter(known), keep = pos.filter(hasExpiry), lost = pos.filter(x => !hasExpiry(x));
+    dropped += lost.length;
     const next = {
       ...cur,
-      cash: d.cash, start: d.START || cur.start, real: d.real || 0, uid: Math.max(d.uid || 0, cur.uid || 0),
-      pos: (d.pos || []).filter(ok), pendingOrders: (d.pendingOrders || []).filter(ok),
+      cash: (d.cash ?? cur.cash) + lost.reduce((a, x) => a + x.q * x.e, 0), start: d.START || cur.start,
+      real: d.real || 0, uid: Math.max(d.uid || 0, cur.uid || 0), pos: keep,
+      pendingOrders: (d.pendingOrders || []).filter(o => known(o) && hasExpiry(o) && o.targetPx > 0),
       journal: (cur.journal || []).concat(d.journal || []),
     };
     const r = await api('PUT', '/api/portfolio/' + dk, next);
-    S.pf[dk] = r.state;
+    adopt(dk, r.state);
     announce(r.events || []);
   }
   setPref('legacy', '1');
   emit('portfolio', {});
+  return dropped;
 }

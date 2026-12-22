@@ -4,51 +4,53 @@ import hashlib
 import hmac
 import re
 import secrets
-import threading
-import time
-from collections import defaultdict, deque
+import sqlite3
 from typing import Optional
 
 from fastapi import Request, Response
 
 from . import config, db
+from .security import RateLimiter
 
 COOKIE = "pd_session"
 ITER = 240_000
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@+-]{3,64}$")
+USERNAME_RE = re.compile(r"[A-Za-z0-9_.@+-]{3,64}")
+MAX_USERNAME, MAX_PASSWORD = 64, 256
 
 
 class AuthError(Exception):
-    def __init__(self, msg: str, status: int = 400):
+    def __init__(self, msg: str, status: int = 400, retry_after: int = 0):
         super().__init__(msg)
         self.status = status
+        self.retry_after = retry_after
 
 
 def _hash_pw(password: str, salt: bytes) -> str:
-    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ITER).hex()
+    # surrogatepass: a lone surrogate in the JSON must hash (and fail) like any other text
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8", "surrogatepass"), salt, ITER).hex()
 
 
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-# ---------- brute-force protection: 8 failed logins per username+IP per 10 minutes
-_fails = defaultdict(deque)
-_fail_lock = threading.Lock()
+# ---------- abuse limits, all per client IP
+# Failed logins: 8 per username+IP, so one account cannot be guessed at speed. Every login, sign-up
+# and upgrade costs a deliberately slow password hash and every guest a database row, so attempts are
+# also capped per IP whatever username is used.
+LOGIN_FAILS = RateLimiter(8, 600)
+LIMITS = {
+    "login": RateLimiter(40, 600),
+    "signup": RateLimiter(10, 3600),
+    "guest": RateLimiter(30, 3600),
+    "upgrade": RateLimiter(20, 3600),
+}
 
 
-def _throttle(key: str) -> None:
-    with _fail_lock:
-        q = _fails[key]
-        while q and time.time() - q[0] > 600:
-            q.popleft()
-        if len(q) >= 8:
-            raise AuthError("Too many failed attempts. Wait a few minutes and try again.", 429)
-
-
-def _record_fail(key: str) -> None:
-    with _fail_lock:
-        _fails[key].append(time.time())
+def limit(action: str, ip: str) -> None:
+    wait = LIMITS[action].hit(ip)
+    if wait:
+        raise AuthError("Too many attempts from this address. Wait a few minutes and try again.", 429, wait)
 
 
 # ---------- users
@@ -58,51 +60,66 @@ def _public(row) -> dict:
 
 
 def _validate_creds(username: str, password: str) -> None:
-    if not USERNAME_RE.match(username or ""):
+    if not USERNAME_RE.fullmatch(username or ""):
         raise AuthError("Username must be 3-64 characters: letters, digits or . _ @ + -")
     if not password or len(password) < 8:
         raise AuthError("Password must be at least 8 characters.")
-    if len(password) > 256:
+    if len(password) > MAX_PASSWORD:
         raise AuthError("Password is too long.")
+
+
+def _display(display_name: str, username: str) -> str:
+    text = (display_name or "")[:256].encode("utf-8", "ignore").decode()
+    return "".join(ch for ch in text if ch.isprintable()).strip()[:64] or username
 
 
 def signup(username: str, password: str, display_name: str = "") -> dict:
     username = (username or "").strip()
     _validate_creds(username, password)
     salt = secrets.token_bytes(16)
-    with db.tx() as c:
-        if c.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
-            raise AuthError("That username is taken.", 409)
-        cur = c.execute(
-            "INSERT INTO users(username, display_name, pw_hash, pw_salt, is_guest, created_at) VALUES (?,?,?,?,0,?)",
-            (username, (display_name or username).strip()[:64], _hash_pw(password, salt), salt.hex(), db.now()))
-        row = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+    pw = _hash_pw(password, salt)
+    try:
+        with db.tx() as c:
+            cur = c.execute("INSERT INTO users(username, display_name, pw_hash, pw_salt, is_guest, created_at) "
+                            "VALUES (?,?,?,?,0,?)",
+                            (username, _display(display_name, username), pw, salt.hex(), db.now()))
+            row = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+    except sqlite3.IntegrityError:
+        raise AuthError("That username is taken.", 409) from None
     return _public(row)
 
 
 def login(username: str, password: str, ip: str) -> dict:
-    username = (username or "").strip()
+    username, password = (username or "").strip(), password or ""
+    wrong = AuthError("Incorrect username or password.", 401)
+    if not USERNAME_RE.fullmatch(username) or len(password) > MAX_PASSWORD:
+        raise wrong  # cannot be a real account: refuse before spending CPU on a hash
     key = f"{username.lower()}|{ip}"
-    _throttle(key)
+    wait = LOGIN_FAILS.wait(key)
+    if wait:
+        raise AuthError("Too many failed attempts. Wait a few minutes and try again.", 429, wait)
     with db.tx() as c:
         row = c.execute("SELECT * FROM users WHERE username=? AND is_guest=0", (username,)).fetchone()
     # constant work whether or not the user exists
     salt = bytes.fromhex(row["pw_salt"]) if row else b"\0" * 16
-    ok = hmac.compare_digest(_hash_pw(password or "", salt), row["pw_hash"] if row else "0")
+    ok = hmac.compare_digest(_hash_pw(password, salt), row["pw_hash"] if row else "0")
     if not row or not ok:
-        _record_fail(key)
-        raise AuthError("Incorrect username or password.", 401)
+        LOGIN_FAILS.record(key)
+        raise wrong
     return _public(row)
 
 
 def create_guest() -> dict:
-    name = "guest_" + secrets.token_hex(4)
-    with db.tx() as c:
-        cur = c.execute(
-            "INSERT INTO users(username, display_name, is_guest, created_at) VALUES (?,?,1,?)",
-            (name, "Demo Trader", db.now()))
-        row = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
-    return _public(row)
+    for _ in range(5):
+        try:
+            with db.tx() as c:
+                cur = c.execute("INSERT INTO users(username, display_name, is_guest, created_at) VALUES (?,?,1,?)",
+                                ("guest_" + secrets.token_hex(4), "Demo Trader", db.now()))
+                row = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+            return _public(row)
+        except sqlite3.IntegrityError:
+            continue  # name collision: draw another
+    raise AuthError("Could not create a demo account. Try again.", 503)
 
 
 def upgrade_guest(user_id: int, username: str, password: str, display_name: str = "") -> dict:
@@ -110,15 +127,17 @@ def upgrade_guest(user_id: int, username: str, password: str, display_name: str 
     username = (username or "").strip()
     _validate_creds(username, password)
     salt = secrets.token_bytes(16)
-    with db.tx() as c:
-        row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        if not row or not row["is_guest"]:
-            raise AuthError("Only demo accounts can be upgraded.")
-        if c.execute("SELECT 1 FROM users WHERE username=? AND id<>?", (username, user_id)).fetchone():
-            raise AuthError("That username is taken.", 409)
-        c.execute("UPDATE users SET username=?, display_name=?, pw_hash=?, pw_salt=?, is_guest=0 WHERE id=?",
-                  (username, (display_name or username).strip()[:64], _hash_pw(password, salt), salt.hex(), user_id))
-        row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    pw = _hash_pw(password, salt)
+    try:
+        with db.tx() as c:
+            cur = c.execute("UPDATE users SET username=?, display_name=?, pw_hash=?, pw_salt=?, is_guest=0 "
+                            "WHERE id=? AND is_guest=1",
+                            (username, _display(display_name, username), pw, salt.hex(), user_id))
+            if not cur.rowcount:
+                raise AuthError("Only demo accounts can be upgraded.")
+            row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    except sqlite3.IntegrityError:
+        raise AuthError("That username is taken.", 409) from None
     return _public(row)
 
 

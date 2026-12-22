@@ -1,8 +1,8 @@
 // Terminal view: market header, chart panel, chain, ticket and the positions/orders/activity
 // workspace. Also owns instrument switching and the expiry roll (judged on the server clock).
-import { S, curDesk, emit, getPref, setPref } from './state.js';
+import { S, on, curDesk, deskOf, emit, getPref, setPref } from './state.js';
 import { serverNow } from './api.js';
-import { getChain, chainKey, expiryInfo, priceInfo } from './pricing.js';
+import { getChain, chainKey, expiryInfo, priceInfo, deskMetrics } from './pricing.js';
 import { pollActive, feedStatus } from './market.js';
 import { renderExpiryBar, renderChain, renderNotices, updateChain, updateCountdown, initChain } from './chain.js';
 import { renderTicket, initTicket, addLeg, updateTicket, purgeExpiredLegs } from './ticket.js';
@@ -17,22 +17,35 @@ let wsTab = 'pos';
 let wsSort = null;
 let thisOnly = getPref('thisOnly', '0') === '1';
 let showChart = getPref('chart', '0') === '1';
-let tvFor = '';
+let tvFor = '', tvPick = '';   // chart now loaded; symbol chosen for the current instrument, if any
 
 // ------------------------------------------------------------------ init
 export function initTerminal() {
   initChain({
     pick: (K, c, s) => addLeg(K, c, s),
-    expiry: code => { if (code === S.active[S.und]) return; S.active[S.und] = code; S.rollNotice = null; renderExpiryBar(); renderChain(); renderNotices(); pollActive(); },
+    expiry: showExpiry,
     retry: () => { S.chainErr[S.und] = null; renderChain(); renderNotices(); pollActive(); },
   });
   initTicket();
   initWorkspace();
+  on('pick-expiry', showExpiry);
+  $('#tvTabs').addEventListener('click', e => { const b = e.target.closest('[data-tv]'); if (b) { tvPick = b.dataset.tv; updateChart(); } });
+  $('#tvForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const v = $('#tvCustom').value.trim().toUpperCase();
+    if (!/^[A-Z0-9_.!&:/*+-]{1,40}$/.test(v)) { toast('Enter a TradingView symbol such as BSE:TCS or BINANCE:BTCUSDT.', { kind: 'warn' }); return; }
+    tvPick = v;
+    updateChart();
+  });
   $('#tvClose').addEventListener('click', () => setChart(false));
   $('#btnImportLegacy').addEventListener('click', async e => {
     const b = e.currentTarget;
     b.disabled = true; b.setAttribute('aria-busy', 'true');
-    try { await importLegacy(); $('#legacyBanner').hidden = true; toast('Imported trades saved in this browser.', { kind: 'success' }); }
+    try {
+      const lost = await importLegacy();
+      $('#legacyBanner').hidden = true;
+      toast('Imported trades saved in this browser.' + (lost ? ` ${lost} option${lost > 1 ? 's' : ''} without an expiry date could not be carried over; the cost was put back into cash.` : ''), { kind: 'success' });
+    }
     catch (err) { toast('Import failed: ' + err.message, { kind: 'error' }); }
     finally { b.disabled = false; b.removeAttribute('aria-busy'); }
   });
@@ -40,10 +53,20 @@ export function initTerminal() {
   if (!getPref('legacy') && Object.keys(legacyData()).length) $('#legacyBanner').hidden = false;
 }
 
+function showExpiry(code) {
+  if (code === S.active[S.und]) return;
+  S.active[S.und] = code;
+  S.rollNotice = null;
+  renderExpiryBar(); renderChain(); renderNotices(); updateTicket();
+  pollActive();
+}
+
 export function selectInstrument(sym) {
   if (!S.inst[sym]) return;
   S.und = sym;
+  tvPick = '';
   setPref('und', sym);
+  setPref('last' + deskOf(sym), sym);
   S.basket = [];
   S.rollNotice = null;
   setPickerLabel();
@@ -103,11 +126,11 @@ function expiryTick() {
 function renderMarketHeader() {
   const i = S.inst[S.und];
   if (!i) return;
-  const venue = i.kind === 'crypto' ? 'Bybit options' : i.kind === 'metal' ? 'modelled options on spot gold' : i.nse ? 'NSE options' : 'BSE options (modelled)';
+  const other = curDesk() === 'IN' ? 'GL' : 'IN';
   $('#mkt').innerHTML = `
     <div class="mkt-id">
       <div class="row"><span class="sym">${esc(i.sym)}</span><span class="badge">${KIND_LABEL[i.kind]}</span><span class="badge accent">${i.currency}</span></div>
-      <div class="nm">${esc(i.name)} · ${venue}</div>
+      <div class="nm">${esc(i.name)}<span id="mVenue"></span></div>
     </div>
     <div class="mkt-px" aria-live="off">
       <span class="px" id="mPx">—</span><span class="chg" id="mChg"></span>
@@ -118,12 +141,18 @@ function renderMarketHeader() {
       <div><dt>Data</dt><dd id="mData">—</dd></div>
       <div><dt title="Implied volatility of the at-the-money strike, annualised">ATM IV</dt><dd id="mIv">—</dd></div>
       <div><dt>Lot size</dt><dd id="mLot">—</dd></div>
-      ${i.has_perp ? '<div><dt title="Bybit perpetual futures mark price">Perp mark</dt><dd id="mPerp">—</dd></div>' : ''}
+      ${i.has_perp ? '<div><dt title="Perpetual futures mark price">Perp mark</dt><dd id="mPerp">—</dd></div>' : ''}
     </dl>
     <div class="mkt-actions">
+      <button type="button" class="btn btn-secondary btn-sm" id="mDesk" title="Go to the ${DESKS[other].name} (${esc(DESKS[other].scope)})">${DESKS[other].name}${icon('arrow-right', 'ic-sm')}</button>
       <button type="button" class="btn btn-secondary btn-sm" id="mChart" aria-pressed="${showChart}" aria-controls="tvPanel">${icon('candles', 'ic-sm')}Chart</button>
     </div>`;
   $('#mChart').addEventListener('click', () => setChart(!showChart));
+  $('#mDesk').addEventListener('click', () => {
+    const last = getPref('last' + other);
+    selectInstrument(S.inst[last] && deskOf(last) === other ? last : other === 'IN' ? 'NIFTY' : 'BTC');
+    $('#mDesk').focus();
+  });
   updateMarketHeader();
 }
 
@@ -148,6 +177,7 @@ function updateMarketHeader() {
   }
   if (ch) {
     const t = ch.data_time || ch.server_time;
+    $('#mVenue').textContent = ch.venue ? ` · ${ch.venue} options` : ' · options priced by model';
     $('#mData').innerHTML = `<span class="badge ${st.state}">${st.label}</span><span title="${esc(ch.source)}">${esc(timeIn(t, dk, true))} · ${esc(ago(serverNow() - t))}</span>`;
     $('#mIv').textContent = ch.atm_iv != null ? ch.atm_iv.toFixed(2) + '%' : '—';
     $('#mLot').textContent = `${ch.lot} ${i.kind === 'crypto' ? u : i.kind === 'metal' ? 'oz' : 'units'}`;
@@ -155,7 +185,7 @@ function updateMarketHeader() {
     $('#mData').innerHTML = `<span class="badge error">No data</span>`;
   }
   const pe = $('#mPerp');
-  if (pe) pe.textContent = S.perp[u] != null ? px(S.perp[u], dk) : '—';
+  if (pe) { pe.textContent = S.perp[u] != null ? px(S.perp[u], dk) : '—'; pe.title = S.perpVenue[u] || ''; }
 }
 
 // ------------------------------------------------------------------ TradingView chart (optional, third-party)
@@ -167,15 +197,25 @@ function setChart(on) {
   if (b) b.setAttribute('aria-pressed', String(on));
   if (on) updateChart(); else { $('#tvInner').innerHTML = ''; tvFor = ''; }
 }
+/** TradingView does not let other sites embed NSE or Gift City charts; those open on tradingview.com. */
+const canEmbed = v => !/^(NSE|NSEIX):/.test(v);
+const tvUrl = v => `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(v)}`;
 export function updateChart(force = false) {
   if (!showChart) return;
+  $('#tvPanel').hidden = false;      // also when the chart was left open last time
   const i = S.inst[S.und];
-  const sym = (i && i.tv) || 'NSE:NIFTY';
+  const tabs = i ? [[i.tv, i.sym], ...(i.charts || [])] : [];
+  if (!tabs.length) return;
+  const sym = tvPick || (tabs.find(([v]) => canEmbed(v)) || tabs[0])[0];
+  if (!tabs.some(([v]) => v === sym)) tabs.push([sym, sym]);
+  $('#tvTabs').innerHTML = tabs.map(([v, label]) => (!canEmbed(v) && v !== sym)
+    ? `<a class="chip" href="${esc(tvUrl(v))}" target="_blank" rel="noopener noreferrer" title="${esc(v)}: opens on tradingview.com, which does not allow this chart on other sites">${esc(label)} ↗</a>`
+    : `<button type="button" class="chip" data-tv="${esc(v)}" aria-pressed="${v === sym}" title="${esc(v)}">${esc(label)}</button>`).join('');
   const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
   if (!force && tvFor === sym + theme) return;
   tvFor = sym + theme;
   $('#tvSym').textContent = sym;
-  $('#tvLink').href = `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`;
+  $('#tvLink').href = tvUrl(sym);
   const box = $('#tvInner');
   box.innerHTML = '';
   const w = document.createElement('div');
@@ -184,7 +224,8 @@ export function updateChart(force = false) {
   const sc = document.createElement('script');
   sc.src = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
   sc.async = true;
-  sc.textContent = JSON.stringify({ autosize: true, symbol: sym, interval: '15', timezone: i && i.desk === 'IN' ? 'Asia/Kolkata' : 'Etc/UTC',
+  sc.textContent = JSON.stringify({ autosize: true, symbol: sym, interval: /^BSE:/.test(sym) ? 'D' : '15',   // BSE embeds have end-of-day data only
+     timezone: i && i.desk === 'IN' ? 'Asia/Kolkata' : 'Etc/UTC',
     theme, style: '1', locale: 'en', allow_symbol_change: true, calendar: false, support_host: 'https://www.tradingview.com' });
   w.appendChild(sc);
   box.appendChild(w);
@@ -200,6 +241,7 @@ function initWorkspace() {
         <button type="button" role="tab" class="ws-tab" data-tab="ord" aria-controls="wsPanel">Orders <span class="count" id="wsOrdN">0</span></button>
         <button type="button" role="tab" class="ws-tab" data-tab="act" aria-controls="wsPanel">Activity</button>
       </div>
+      <div class="ws-pl" id="wsPl"></div>
       <div class="panel-tools" id="wsTools"></div>
     </div>
     <div class="ws-body" id="wsPanel" role="tabpanel" tabindex="0" aria-label="Positions"></div>`;
@@ -262,13 +304,22 @@ export function renderWorkspace() {
     panel.innerHTML = ordersTable(ord, dk, { emptyHtml: `<div class="empty"><h3>No pending orders on ${esc(scope)}</h3><p>Switch the ticket to <b>Limit</b> to rest an order at your price.</p></div>` });
     updateOrderCells(panel, dk);
   } else panel.innerHTML = activityList(dk);
+  updateDeskPl(dk);
 }
 
 function updateWorkspaceCells() {
   const dk = curDesk(), panel = $('#wsPanel');
   if (!panel || !S.pf[dk]) return;
+  updateDeskPl(dk);
   if (wsTab === 'pos') updatePositionCells(panel, dk);
   else if (wsTab === 'ord') updateOrderCells(panel, dk);
+}
+
+/** The desk's P&L at a glance, next to its positions. */
+function updateDeskPl(dk) {
+  const m = deskMetrics(dk), item = (label, v) => `<span>${label} <b class="num ${tone(v)}">${money(v, dk, { sign: true })}</b></span>`;
+  $('#wsPl').innerHTML = item('Unrealised', m.upl) + item('Realised', m.real) + item('Net P&amp;L', m.pnl);
+  $('#wsPl').title = m.known ? `${DESKS[dk].name}. Net is equity less starting capital.` : 'Some prices are still loading.';
 }
 
 function activityList(dk) {

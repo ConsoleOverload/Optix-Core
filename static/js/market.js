@@ -12,7 +12,7 @@ function store(d) {
   S.spot[u] = d.spot;
   S.prev[u] = d.prev_close;
   S.spotTime[u] = d.spot_time;
-  if (d.perp != null) S.perp[u] = d.perp;
+  if (d.perp != null) { S.perp[u] = d.perp; S.perpVenue[u] = d.perp_venue; }
   S.expiries[u] = d.expiries;
   S.chains[chainKey(u, d.expiry)] = d;
 }
@@ -25,10 +25,18 @@ export async function fetchChain(u, exp, nSide = 20) {
   return d;
 }
 
-let seq = 0;
-/** Poll the selected instrument's selected expiry. */
+/** Nothing held or resting, and nobody is looking: polling can rest. With open positions or orders it
+ *  must go on in the background, because stops, targets and limit orders are checked in this page. */
+export const pollingPaused = () => document.hidden &&
+  ['IN', 'GL'].every(dk => !S.pf[dk] || (!S.pf[dk].pos.length && !S.pf[dk].pendingOrders.length));
+
+let seq = 0, activeKey = null;
+/** Poll the selected instrument's selected expiry. A slow reply is waited for, not asked for twice. */
 export async function pollActive() {
-  const u = S.und, requested = S.active[u], mine = ++seq;
+  const u = S.und, requested = S.active[u], want = chainKey(u, requested || '');
+  if (activeKey === want) return;
+  const mine = ++seq;
+  activeKey = want;
   try {
     const d = await fetchChain(u, requested, 20);
     if (mine !== seq || u !== S.und) return;
@@ -43,11 +51,19 @@ export async function pollActive() {
     if (u !== S.und) return;
     S.chainErr[u] = { msg: e.message, at: serverNow() };
     emit('chain-error', { u, error: e });
+  } finally {
+    if (mine === seq) activeKey = null;
   }
 }
 
+let auxBusy = false;
 /** Keep prices fresh for everything held or being built that is not on screen. */
 export async function pollAux() {
+  if (auxBusy) return;
+  auxBusy = true;
+  try { await fetchAux(); } finally { auxBusy = false; }
+}
+async function fetchAux() {
   const want = new Map(), perps = new Set(), now = serverNow();
   const add = (u, exp) => {
     if (!u || !exp || (u === S.und && exp === S.active[u])) return;
@@ -67,7 +83,7 @@ export async function pollAux() {
     ...[...want.values()].map(([u, exp]) => fetchChain(u, exp, 40).catch(() => null)),
     ...[...perps].map(u => api('GET', '/api/quote?sym=' + encodeURIComponent(u)).then(q => {
       S.spot[u] = q.spot; S.spotTime[u] = q.spot_time;
-      if (q.perp != null) S.perp[u] = q.perp;
+      if (q.perp != null) { S.perp[u] = q.perp; S.perpVenue[u] = q.perp_venue; }
     }).catch(() => null)),
   ]);
   emit('aux');

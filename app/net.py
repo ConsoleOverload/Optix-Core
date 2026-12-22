@@ -1,9 +1,12 @@
 """Shared HTTP session, TTL cache with stale fallback, and per-provider circuit breakers."""
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import requests
+
+from . import config
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -31,6 +34,16 @@ class UpstreamError(Exception):
     pass
 
 
+def safe_error(err: object) -> str:
+    """Error text fit for logs and API responses. HTTP errors quote the full URL, whose query string
+    can hold an API key, so query strings and any configured credential are removed."""
+    text = re.sub(r"\?[^\s'\")]*", "", str(err))
+    for secret in (config.TWELVE_DATA_KEY, config.GROWW_API_KEY, config.GROWW_API_SECRET, config.GROWW_ACCESS_TOKEN):
+        if secret:
+            text = text.replace(secret, "[hidden]")
+    return text[:200]
+
+
 class Breaker:
     """Skip a provider for `cooldown` seconds after `threshold` consecutive failures."""
 
@@ -52,7 +65,7 @@ class Breaker:
     def fail(self, err: Exception) -> None:
         with self._lock:
             self.fails += 1
-            self.last_error = f"{type(err).__name__}: {err}"[:200]
+            self.last_error = f"{type(err).__name__}: {safe_error(err)}"[:200]
             if self.fails >= self.threshold:
                 self.open_until = time.time() + self.cooldown
 

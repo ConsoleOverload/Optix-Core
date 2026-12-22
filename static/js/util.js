@@ -84,13 +84,16 @@ export const timeIn = (ts, desk, secs = false) =>
 /** Local date-time with the viewer's zone, e.g. "16 Dec 2026, 21:48 GMT+5:30". */
 export const localDateTime = ts => dfmt(ts, { ...DATE, ...TIME, timeZoneName: 'short' });
 export const localDate = ts => dfmt(ts, DATE);
+/** Expiry codes are ISO dates; trades imported from the first version use DDMMYY. */
+const codeDate = code => new Date((/^\d{6}$/.test(code) ? `20${code.slice(4)}-${code.slice(2, 4)}-${code.slice(0, 2)}` : code) + 'T00:00:00Z');
 export const shortDate = (code, withYearIfNot) => {
-  const d = new Date(code + 'T00:00:00Z');
+  const d = codeDate(code);
+  if (Number.isNaN(d.getTime())) return String(code ?? '');
   const y = d.getUTCFullYear();
   const base = dfmt(d, { day: '2-digit', month: 'short' }, 'UTC');
   return y === withYearIfNot ? base : `${base} ’${String(y).slice(2)}`;
 };
-export const weekday = code => dfmt(new Date(code + 'T00:00:00Z'), { weekday: 'short' }, 'UTC');
+export const weekday = code => { const d = codeDate(code); return Number.isNaN(d.getTime()) ? '' : dfmt(d, { weekday: 'short' }, 'UTC'); };
 
 export function ago(ms) {
   if (!ok(ms)) return '';
@@ -131,6 +134,13 @@ export const cpLabel = c => (c === 'C' ? 'CE' : c === 'P' ? 'PE' : 'PERP');
 export const contract = x => (x.c === 'F' ? `${x.u} PERP` : `${x.u} ${strike(x.K)} ${cpLabel(x.c)}`);
 
 // ------------------------------------------------------------------ misc
+/** Spreadsheet cell: text that Excel or Sheets would run as a formula gets a leading apostrophe.
+ *  Real numbers are left as numbers. */
+export const safeCell = v => (typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? "'" + v : v);
+export const toCsv = rows => {
+  const keys = Object.keys(rows[0]), cell = v => `"${String(safeCell(v) ?? '').replace(/"/g, '""')}"`;
+  return [keys.map(cell).join(','), ...rows.map(r => keys.map(k => cell(r[k])).join(','))].join('\r\n');
+};
 export const icon = (name, cls = '') =>
   `<svg class="ic ${cls}" aria-hidden="true" focusable="false"><use href="#i-${name}"></use></svg>`;
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));

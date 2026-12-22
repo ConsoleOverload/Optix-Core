@@ -17,18 +17,20 @@ Account (login required)
 """
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Optional
-from urllib.parse import urlparse
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import auth, config, db, expiry, market, portfolio
 from app.instruments import ALL, resolve
 from app.net import BREAKERS
+from app.providers import groww
+from app.security import Guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("paperdesk")
@@ -49,30 +51,32 @@ async def _settle_loop():
 async def lifespan(_app: FastAPI):
     db.init()
     task = asyncio.create_task(_settle_loop())
-    yield
-    task.cancel()
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
-app = FastAPI(title="Paper Desk", lifespan=lifespan)
+# the interactive API docs are off: they would publish the whole API surface to anyone who can connect
+app = FastAPI(title="Paper Desk", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(Guard)  # same-origin writes, body size limits, security headers
 app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static")
-
-
-@app.middleware("http")
-async def same_origin_writes(request: Request, call_next):
-    """CSRF guard: state-changing API calls must come from this site."""
-    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
-        origin = request.headers.get("origin")
-        if origin and urlparse(origin).netloc != request.headers.get("host"):
-            return JSONResponse({"error": "cross-origin request blocked"}, status_code=403)
-    response = await call_next(request)
-    if request.url.path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-cache"  # revalidate (ETag) so edits show up at once
-    return response
 
 
 @app.exception_handler(auth.AuthError)
 async def _auth_err(_req, exc: auth.AuthError):
-    return JSONResponse({"error": str(exc)}, status_code=exc.status)
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return JSONResponse({"error": str(exc)}, status_code=exc.status, headers=headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def _bad_request(_req, exc: RequestValidationError):
+    # never echo the input back: it can hold a password, or values that are not valid JSON
+    fields = sorted({str(e["loc"][-1]) for e in exc.errors() if e.get("loc")})
+    return JSONResponse({"error": "The request was not valid" + (f" ({', '.join(fields)})." if fields else ".")},
+                        status_code=422)
 
 
 @app.exception_handler(portfolio.Conflict)
@@ -147,16 +151,22 @@ def quote(sym: str = Query(..., max_length=32)):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "providers": [b.status() for b in BREAKERS.values()]}
+    return {"ok": True, "providers": [b.status() for b in BREAKERS.values()
+                                     if b.name != "groww" or groww.enabled()]}
 
 
 # ------------------------------------------------------------------ auth
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
 def _creds(body: dict):
     return str(body.get("username", "")), str(body.get("password", "")), str(body.get("display_name", ""))
 
 
 @app.post("/api/auth/signup")
-def signup(response: Response, body: dict = Body(...)):
+def signup(request: Request, response: Response, body: dict = Body(...)):
+    auth.limit("signup", _ip(request))
     u, p, d = _creds(body)
     user = auth.signup(u, p, d)
     auth.start_session(response, user["id"])
@@ -165,21 +175,24 @@ def signup(response: Response, body: dict = Body(...)):
 
 @app.post("/api/auth/login")
 def login(request: Request, response: Response, body: dict = Body(...)):
+    auth.limit("login", _ip(request))
     u, p, _ = _creds(body)
-    user = auth.login(u, p, request.client.host if request.client else "?")
+    user = auth.login(u, p, _ip(request))
     auth.start_session(response, user["id"])
     return {"user": user}
 
 
 @app.post("/api/auth/guest")
-def guest(response: Response):
+def guest(request: Request, response: Response):
+    auth.limit("guest", _ip(request))
     user = auth.create_guest()
     auth.start_session(response, user["id"])
     return {"user": user}
 
 
 @app.post("/api/auth/upgrade")
-def upgrade(body: dict = Body(...), user: dict = Depends(require_user)):
+def upgrade(request: Request, body: dict = Body(...), user: dict = Depends(require_user)):
+    auth.limit("upgrade", _ip(request))
     u, p, d = _creds(body)
     return {"user": auth.upgrade_guest(user["id"], u, p, d)}
 

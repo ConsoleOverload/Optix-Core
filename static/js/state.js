@@ -9,7 +9,7 @@ export const S = {
   pf: { IN: null, GL: null },   // portfolio state per desk (server is the source of truth)
   chains: {},            // `${sym}|${expiry}` -> chain payload
   expiries: {},          // sym -> latest live expiry list
-  spot: {}, perp: {}, prev: {}, spotTime: {},
+  spot: {}, perp: {}, perpVenue: {}, prev: {}, spotTime: {},
   active: {},            // sym -> selected expiry code
   chainErr: {},          // sym -> { msg, at }
   lastOk: {},            // sym -> server time of the last successful chain poll
@@ -23,6 +23,7 @@ export const S = {
 const KEYS = {
   theme: 'paperdesk.theme', und: 'paperdesk.und', greeks: 'paperdesk.greeks', chart: 'paperdesk.chart',
   sound: 'paperdesk.sound', nside: 'paperdesk.nside', recent: 'paperdesk.recent', lev: 'paperdesk.lev',
+  presetSide: 'paperdesk.presetSide', lastIN: 'paperdesk.lastIN', lastGL: 'paperdesk.lastGL',
   thisOnly: 'paperdesk.thisonly', legacy: 'paperdesk.legacyImported',
 };
 export function getPref(k, d = null) {

@@ -2,16 +2,18 @@
 // futures ticket for instruments that have one.
 import { S, curDesk, getPref, setPref, emit } from './state.js';
 import { serverNow } from './api.js';
+import { fetchChain } from './market.js';
 import { getChain, expiryInfo, estFill, quote, priceInfo, lotOf, analyzePayoff, atmIv, margin } from './pricing.js';
 import { orderCheck, placeOptions, placePerp, legQty, nextId } from './trade.js';
 import { payoffChart } from './charts.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
-import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct } from './util.js';
+import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown } from './util.js';
 
 let mode = 'options';           // options | perp
 let orderType = 'MKT';
 let perpSide = 1;
 let showPresets = getPref('presets', '1') !== '0';
+let presetSide = getPref('presetSide', 'all');   // all | buy | sell
 
 const PRESETS = [
   ['Bullish', [['buy_call', 'Buy call', 'Long ATM call: profits if the underlying rises; risk limited to the premium'],
@@ -37,6 +39,15 @@ const PRESET_LEGS = {
   iron_fly: [[0, 'C', -1], [0, 'P', -1], [3, 'C', 1], [-3, 'P', 1]],
 };
 
+/** Buying strategies start with a debit and a limited loss; selling strategies collect a credit. */
+const BUYING = new Set(['buy_call', 'buy_put', 'bull_call', 'bear_put', 'long_straddle', 'long_strangle']);
+function presetRows() {
+  const show = id => presetSide === 'all' || BUYING.has(id) === (presetSide === 'buy');
+  return PRESETS.map(([g, list]) => [g, list.filter(([id]) => show(id))]).filter(([, list]) => list.length)
+    .map(([g, list]) => `<div class="preset-row"><span>${g}</span><div class="chips">
+      ${list.map(([id, label, tip]) => `<button type="button" class="chip" data-preset="${id}" title="${esc(tip)}">${label}</button>`).join('')}</div></div>`).join('');
+}
+
 // ------------------------------------------------------------------ structure
 export function renderTicket() {
   const i = S.inst[S.und], dk = curDesk(), perp = !!(i && i.has_perp);
@@ -53,12 +64,15 @@ export function renderTicket() {
         <div class="sec-title"><h3>Strategy presets</h3>
           <button type="button" class="btn btn-quiet btn-sm" id="tkPresetToggle" aria-expanded="${showPresets}" aria-controls="tkPresets">${showPresets ? 'Hide' : 'Show'}</button></div>
         <div class="presets" id="tkPresets" ${showPresets ? '' : 'hidden'}>
-          ${PRESETS.map(([g, list]) => `<div class="preset-row"><span>${g}</span><div class="chips">
-            ${list.map(([id, label, tip]) => `<button type="button" class="chip" data-preset="${id}" title="${esc(tip)}">${label}</button>`).join('')}</div></div>`).join('')}
+          <div class="seg" role="group" aria-label="Show strategies">${[['all', 'All'], ['buy', 'Buying'], ['sell', 'Selling']].map(([v, l]) =>
+            `<button type="button" data-pside="${v}" aria-pressed="${v === presetSide}">${l}</button>`).join('')}</div>
+          <div class="presets" id="tkPresetRows">${presetRows()}</div>
         </div>
       </section>
       <section class="ticket-sec">
         <div class="sec-title"><h3 id="tkLegsH">Legs</h3><button type="button" class="btn btn-quiet btn-sm" id="tkClear" hidden>${icon('trash', 'ic-sm')}Clear</button></div>
+        <div class="leg-expiry"><label for="tkExpiry">Expiry</label><select class="select sm auto" id="tkExpiry" data-focus="tk-exp"></select>
+          <span class="faint" id="tkExpLeft"></span></div>
         <div class="legs" id="tkLegs" aria-labelledby="tkLegsH"></div>
       </section>
       <section class="ticket-sec" id="tkOrderSec" hidden>
@@ -68,6 +82,7 @@ export function renderTicket() {
             <button type="button" role="radio" data-ot="LMT" aria-checked="${orderType === 'LMT'}">Limit</button></div></div>
         <p class="assume" id="tkAssume">${icon('info', 'ic-sm')}<span></span></p>
         <dl class="metrics mt-s" id="tkMetrics"></dl>
+        <p class="plain" id="tkPlain"></p>
       </section>
       <section class="ticket-sec" id="tkPayoffSec" hidden>
         <div class="sec-title"><h3>Payoff</h3><span class="faint" id="tkHorizon"></span></div>
@@ -90,21 +105,21 @@ export function renderTicket() {
 function perpMarkup(i) {
   const lev = getPref('lev', '5');
   return `<section class="ticket-sec">
-      <div class="sec-title"><h3>${esc(i.perp)} perpetual</h3><span class="badge brass">Bybit linear perp</span></div>
+      <div class="sec-title"><h3>${esc(i.perp)} perpetual</h3><span class="badge brass" id="pfVenue">Linear perp</span></div>
       <div class="seg side" role="radiogroup" aria-label="Direction" id="pfSide">
         <button type="button" role="radio" data-side="1" aria-checked="${perpSide > 0}" aria-pressed="${perpSide > 0}">Long</button>
         <button type="button" role="radio" data-side="-1" aria-checked="${perpSide < 0}" aria-pressed="${perpSide < 0}">Short</button></div>
       <div class="perp-grid mt">
         <label class="field">Contracts<input class="input num" id="pfQty" type="number" min="1" step="1" value="1" inputmode="numeric">
           <span class="field-hint" id="pfQtyHint"></span></label>
-        <label class="field">Leverage<select class="select" id="pfLev">${[2, 5, 10, 20].map(l => `<option value="${l}" ${String(l) === lev ? 'selected' : ''}>${l}×</option>`).join('')}</select>
+        <label class="field">Leverage<select class="select" id="pfLev">${[2, 5, 10, 20, 25, 50].map(l => `<option value="${l}" ${String(l) === lev ? 'selected' : ''}>${l}×</option>`).join('')}</select>
           <span class="field-hint">Sets the margin estimate</span></label>
         <label class="field">Order type<select class="select" id="pfType"><option value="MKT">Market</option><option value="LMT">Limit</option></select></label>
         <label class="field" id="pfLmtWrap" hidden>Limit price<input class="input num" id="pfLmt" type="number" step="0.01" inputmode="decimal"></label>
       </div>
     </section>
     <section class="ticket-sec"><dl class="metrics" id="pfMetrics"></dl>
-      <p class="perp-note mt-s">${icon('info', 'ic-sm')} Simulated at the Bybit mark price${i.sym === 'XAUUSD' ? ' of XAUTUSDT (a token backed by one troy ounce of gold)' : ''}. Funding payments, fees and automatic liquidation are not modelled.</p>
+      <p class="perp-note mt-s">${icon('info', 'ic-sm')} Simulated at the exchange's mark price${i.sym === 'XAUUSD' ? ' for a token backed by one troy ounce of gold' : ''}: Bybit, or Delta India if Bybit is down. Funding payments, fees and automatic liquidation are not modelled.</p>
     </section>`;
 }
 
@@ -150,6 +165,47 @@ export function purgeExpiredLegs() {
   }
 }
 
+let expKey = '';
+/** The strategy's expiry. Changing it moves every leg; legs picked from other expiries show as mixed. */
+function renderLegExpiry() {
+  const sel = $('#tkExpiry');
+  if (!sel) return;
+  const now = serverNow(), dk = curDesk(), list = (S.expiries[S.und] || []).filter(e => e.ts > now);
+  const codes = [...new Set(S.basket.map(l => l.exp))];
+  const cur = codes.length > 1 ? '' : codes[0] || S.active[S.und] || '';
+  const key = [S.und, list.map(e => e.code).join(), codes.length > 1, cur].join('|');
+  if (key !== expKey || !sel.options.length) {
+    expKey = key;
+    sel.innerHTML = (codes.length > 1 ? '<option value="" selected disabled>Mixed expiries</option>' : '') +
+      list.map(e => `<option value="${esc(e.code)}" ${e.code === cur ? 'selected' : ''}>${esc(shortDate(e.code))} · ${esc(e.kind || '')}</option>`).join('');
+    sel.disabled = !list.length;
+  }
+  const e = list.find(x => x.code === cur);
+  $('#tkExpLeft').textContent = e ? `${countdown(e.ts - now)} left (${DESKS[dk].tzLabel})` : '';
+}
+
+async function moveToExpiry(code) {
+  const u = S.und, e = expiryInfo(u, code), sel = $('#tkExpiry');
+  if (!e) return;
+  let ch;
+  sel.disabled = true;
+  try { ch = await fetchChain(u, code, 40); }
+  catch (err) { toast(`Couldn't load the ${shortDate(code)} expiry: ${err.message}`, { kind: 'warn' }); }
+  sel.disabled = false;
+  expKey = '';
+  if (!ch || ch.expiry !== code || u !== S.und) { renderLegExpiry(); return; }
+  let snapped = 0;
+  for (const l of S.basket) {
+    // the new expiry may not list the same strikes: use the nearest one that exists
+    const K = ch.rows.reduce((a, r) => (Math.abs(r.k - l.K) < Math.abs(a - l.K) ? r.k : a), ch.rows[0].k);
+    if (K !== l.K) snapped++;
+    Object.assign(l, { K, exp: e.code, expLabel: e.label, expTs: e.ts, limit: null });
+  }
+  emit('pick-expiry', code);
+  basketChanged();
+  if (S.basket.length) toast(`Strategy moved to the ${shortDate(code)} expiry.${snapped ? ` ${snapped} strike${snapped > 1 ? 's were' : ' was'} not listed there and moved to the nearest one.` : ''}`, { kind: 'info' });
+}
+
 function basketChanged() { renderLegs(); emit('basket'); }
 
 function strikeOptions(l) {
@@ -192,6 +248,7 @@ export function renderLegs() {
 // ------------------------------------------------------------------ live numbers
 export function updateTicket() {
   if (!$('#tkFoot')) return;
+  renderLegExpiry();
   if (mode === 'perp') return updatePerp();
   const dk = curDesk(), legs = S.basket, s = S.pf[dk];
   const avail = s ? s.cash - margin(s.pos) : null;
@@ -207,7 +264,7 @@ export function updateTicket() {
   // per-leg estimates
   for (const l of legs) {
     const f = estFill(l.u, l.K, l.c, l.exp, l.expTs, l.s), el = $('#lp-' + l.id);
-    if (el) el.innerHTML = f ? `Est. <b>${px(f.px, dk)}</b> <span class="faint">${f.basis === 'model' ? 'model price' : f.basis}</span>` : 'Est. <span class="faint">loading…</span>';
+    if (el) el.innerHTML = f ? `Est. <b>${px(f.px, dk)}</b> <span class="faint">${f.basis === 'model' ? 'model price' : esc(f.basis)}</span>` : 'Est. <span class="faint">loading…</span>';
     if (orderType === 'LMT' && l.limit == null && f) {
       l.limit = +f.px.toFixed(dk === 'IN' ? 2 : 4);
       const inp = document.querySelector(`[data-limit="${l.id}"]`);
@@ -269,7 +326,10 @@ function renderMetrics(legs, chk, dk) {
   const maxL = !a ? '—' : a.unlimitedLoss ? 'Unlimited' : money(a.maxLoss, dk, { sign: true });
   const lossNote = a && a.unlimitedLoss ? `<small>Loss keeps growing if ${esc(u)} rises (net short calls)</small>`
     : a && a.lossToZero && a.maxLoss < 0 ? `<small>Reached only if ${esc(u)} falls to zero</small>` : '';
+  const need = cost == null ? null : Math.max(0, cost + chk.marginAdd);
+  $('#tkPlain').textContent = a ? plainWords(a, dk) : '';
   box.innerHTML = `
+    <div class="wide"><dt title="Virtual cash this order uses: net premium plus the margin it adds">Capital needed</dt><dd>${money(need, dk)}${need == null ? '' : ` <small>${cost > 0 ? `premium ${money(cost, dk)}` : `credit ${money(-cost, dk)} received`}${chk.marginAdd > 0 ? `, margin ${money(chk.marginAdd, dk)}` : ''}</small>`}</dd></div>
     <div><dt>Net premium</dt><dd>${cost == null ? '—' : `${money(Math.abs(cost), dk)} <small>${cost > 0 ? 'debit' : cost < 0 ? 'credit' : ''}</small>`}</dd></div>
     <div><dt title="Estimated SPAN-like margin added by this order">Margin (est.)</dt><dd>${chk.missing ? '—' : money(chk.marginAdd, dk)}</dd></div>
     <div><dt>Max profit</dt><dd class="pos">${maxP}</dd></div>
@@ -278,6 +338,14 @@ function renderMetrics(legs, chk, dk) {
     <div><dt title="Change in value per 1-point move in ${esc(u)}">Net Δ (units)</dt><dd>${g.ok ? num(g.d, dk, 2) : '—'}</dd></div>
     <div><dt title="Value change per calendar day (time decay)">Θ per day</dt><dd class="${tone(g.t)}">${g.ok ? money(g.t, dk, { sign: true, dp: 2 }) : '—'}</dd></div>
     <div class="wide"><dt title="Value change per 1 point of implied volatility">ν per vol point</dt><dd>${g.ok ? money(g.v, dk, { sign: true, dp: 2 }) : '—'}</dd></div>`;
+}
+
+/** The payoff at expiry in one or two sentences. */
+export function plainWords(a, dk) {
+  const best = a.unlimitedProfit ? 'Profit has no upper limit.' : a.maxProfit > 0 ? `Best case at expiry: you make ${money(a.maxProfit, dk)}.` : 'This cannot make a profit at expiry.';
+  const worst = a.unlimitedLoss ? 'Loss has no upper limit.' : a.maxLoss < 0 ? `Worst case: you lose ${money(-a.maxLoss, dk)}.` : 'It cannot lose money at expiry at these prices.';
+  const be = a.breakevens.map(b => px(b, dk));
+  return `${best} ${worst}${be.length ? ` You break even near ${be.length > 1 ? be.slice(0, -1).join(', ') + ' and ' + be[be.length - 1] : be[0]}.` : ''}`;
 }
 
 function renderPayoff(legs, chk, dk) {
@@ -324,12 +392,13 @@ function updatePerp() {
   const unit = u === 'XAUUSD' ? 'oz' : u;
   $('#pfQtyHint').textContent = `1 contract = ${qty(lot, dk)} ${unit} · ${qty(n * lot, dk)} ${unit} total`;
   $('#pfLmtWrap').hidden = type !== 'LMT';
+  $('#pfVenue').textContent = `${S.perpVenue[u] || 'Linear'} perp`;
   const entry = type === 'LMT' && limit > 0 ? limit : mark;
   const notional = entry ? n * lot * entry : null, im = notional ? notional / lev : null;
   const move = 100 / lev, adverse = entry ? entry * (1 - perpSide * move / 100) : null;
   const avail = s.cash - margin(s.pos);
   $('#pfMetrics').innerHTML = `
-    <div><dt>Mark price</dt><dd>${mark ? px(mark, dk) : '—'} <small>${info && info.src === 'spot' ? 'spot (perp unavailable)' : 'Bybit'}</small></dd></div>
+    <div><dt>Mark price</dt><dd>${mark ? px(mark, dk) : '—'} <small>${info && info.src === 'spot' ? 'spot (perp unavailable)' : esc(S.perpVenue[u] || '')}</small></dd></div>
     <div><dt>Notional</dt><dd>${money(notional, dk)}</dd></div>
     <div><dt title="Notional divided by leverage">Initial margin (est.)</dt><dd>${money(im, dk)}</dd></div>
     <div><dt>Available</dt><dd>${money(avail, dk)}</dd></div>
@@ -359,6 +428,10 @@ export function initTicket() {
     if (t.id === 'tkPresetToggle') {
       showPresets = !showPresets; setPref('presets', showPresets ? '1' : '0');
       $('#tkPresets').hidden = !showPresets; t.setAttribute('aria-expanded', String(showPresets)); t.textContent = showPresets ? 'Hide' : 'Show';
+    } else if (d.pside) {
+      presetSide = d.pside; setPref('presetSide', presetSide);
+      root.querySelectorAll('[data-pside]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.pside === presetSide)));
+      $('#tkPresetRows').innerHTML = presetRows();
     } else if (d.preset) loadPreset(d.preset);
     else if (t.id === 'tkClear') clearBasket();
     else if (d.flip) { const l = S.basket.find(x => x.id === +d.flip); if (l) { l.s *= -1; l.limit = null; basketChanged(); } }
@@ -379,7 +452,8 @@ export function initTicket() {
   });
   root.addEventListener('change', e => {
     const el = e.target, d = el.dataset;
-    if (d.strike) { const l = S.basket.find(x => x.id === +d.strike); if (l) { l.K = +el.value; l.limit = null; basketChanged(); } }
+    if (el.id === 'tkExpiry') moveToExpiry(el.value);
+    else if (d.strike) { const l = S.basket.find(x => x.id === +d.strike); if (l) { l.K = +el.value; l.limit = null; basketChanged(); } }
     else if (d.lots) { const l = S.basket.find(x => x.id === +d.lots); if (l) { l.lots = Math.max(1, Math.min(1000, Math.round(+el.value) || 1)); basketChanged(); } }
     else if (d.limit) { const l = S.basket.find(x => x.id === +d.limit); if (l) { l.limit = parseFloat(el.value) || null; updateTicket(); } }
     else if (el.id === 'pfLev') { setPref('lev', el.value); updatePerp(); }
@@ -415,7 +489,7 @@ function reviewOrder(legs) {
   const dk = curDesk(), chk = orderCheck(legs), lmt = orderType === 'LMT';
   const rows = legs.map((l, i) => `<tr><td class="l"><span class="tag-side ${l.s > 0 ? 'buy' : 'sell'}">${l.s > 0 ? 'BUY' : 'SELL'}</span></td>
     <td class="l">${esc(contract(l))} <span class="pill">${esc(shortDate(l.exp))}</span></td><td>${l.lots} × ${qty(lotOf(l.u), dk)}</td>
-    <td>${lmt ? px(l.limit, dk) : chk.fills[i] ? px(chk.fills[i].px, dk) : '—'}</td><td class="l faint">${lmt ? 'limit' : chk.fills[i] ? chk.fills[i].basis : ''}</td></tr>`).join('');
+    <td>${lmt ? px(l.limit, dk) : chk.fills[i] ? px(chk.fills[i].px, dk) : '—'}</td><td class="l faint">${lmt ? 'limit' : chk.fills[i] ? esc(chk.fills[i].basis) : ''}</td></tr>`).join('');
   const body = `<p>${lmt ? 'Each leg will rest as a separate limit order' : 'All legs fill now at the estimated prices below'} on the <b>${DESKS[dk].name}</b>. This is a paper order: no real order is sent.</p>
     <table class="tbl"><thead><tr><th class="l">Side</th><th class="l">Contract</th><th>Lots × size</th><th>${lmt ? 'Limit' : 'Est. price'}</th><th class="l">Basis</th></tr></thead><tbody>${rows}</tbody></table>
     ${lmt ? '' : `<dl class="kv mt">

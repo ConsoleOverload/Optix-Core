@@ -131,9 +131,12 @@ def build_expiries(dates: Iterable[dt.date], desk: str, now: Optional[int] = Non
         last_in_month[(d.year, d.month)] = d
     out = []
     for d in live:
-        kind = "monthly" if last_in_month[(d.year, d.month)] == d else "weekly"
-        if kind == "weekly" and d.weekday() != (4 if desk == "GL" else d.weekday()):
-            kind = "daily"  # crypto dailies (non-Friday, non-month-end)
+        if last_in_month[(d.year, d.month)] == d:
+            kind = "monthly"
+        elif desk == "GL" and d.weekday() != 4:
+            kind = "daily"  # crypto lists an expiry every day; weeklies are the Fridays
+        else:
+            kind = "weekly"
         ts = ts_for(desk, d)
         moved = _shifted_from(d, std_weekday) if desk == "IN" else None
         out.append({
@@ -188,13 +191,14 @@ def session(desk: str, kind: str, now: Optional[int] = None) -> dict:
 def code_to_ts(code: str, desk: str) -> Optional[int]:
     """Expiry code -> timestamp. Accepts ISO dates plus legacy codes saved by older versions
     (Delta 'DDMMYY' = 12:00 UTC)."""
-    if not code or code == "perpetual":
+    if not isinstance(code, str) or not code.isascii():
         return None
     try:
-        return ts_for(desk, dt.date.fromisoformat(code))
-    except ValueError:
+        if len(code) == 10 and code[5:7].isdigit():  # not the ISO week form, e.g. 2026-W01-1
+            return ts_for(desk, dt.date.fromisoformat(code))
+        if len(code) == 6 and code.isdigit():
+            d = dt.date(2000 + int(code[4:]), int(code[2:4]), int(code[:2]))
+            return ts_ms(d, dt.time(12, 0), UTC)
+    except (ValueError, OverflowError):
         pass
-    if len(code) == 6 and code.isdigit():
-        d = dt.date(2000 + int(code[4:]), int(code[2:4]), int(code[:2]))
-        return ts_ms(d, dt.time(12, 0), UTC)
     return None

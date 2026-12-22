@@ -5,12 +5,14 @@ and Greeks came from (exchange, bid/ask midpoint, last trade or Black-Scholes mo
 chain reports when its data was produced and whether it is live, model or stale. Nothing that
 was not quoted by an exchange is presented as a quote: missing bid/ask stay empty. Source order:
   NSE indices & stocks : NSE option-chain-v3 (live)      -> model anchored to Yahoo spot + India VIX / realised vol
-  SENSEX (BSE)         : model anchored to Yahoo ^BSESN + India VIX
+  SENSEX (BSE)         : Groww, if configured (live)    -> model anchored to Yahoo ^BSESN + India VIX
+  (NSE names also try Groww, if configured, when NSE is unreachable)
   SOL / BTC / ETH      : Bybit options (live, with Greeks) -> Deribit options -> model
   XAUUSD               : model anchored to live gold price, IV from CBOE Gold VIX (^GVZ)
 """
 import datetime as dt
 import logging
+import math
 import statistics
 import threading
 import time
@@ -18,7 +20,8 @@ from typing import Dict, List, Optional, Tuple
 
 from . import bs, config, db, expiry
 from .instruments import Instrument
-from .providers import crypto, nse, yahoo
+from .net import safe_error
+from .providers import crypto, groww, nse, yahoo
 
 log = logging.getLogger("paperdesk.market")
 
@@ -72,7 +75,7 @@ def get_spot(inst: Instrument) -> dict:
         try:
             r = fn()
         except Exception as e:
-            errors.append(f"{name}: {e}")
+            errors.append(f"{name}: {safe_error(e)}")
             continue
         px = r.get("price")
         if not px or px <= 0:
@@ -105,16 +108,25 @@ def prev_close(inst: Instrument) -> Optional[float]:
 
 
 def perp_info(inst: Instrument) -> Optional[dict]:
-    """Bybit perpetual mark price for instruments that have a perp ticket."""
+    """Perpetual mark price for instruments that have a perp ticket: Bybit, else Delta India. An old
+    cached Bybit value is used only if Delta has nothing fresh."""
     if not inst.perp:
         return None
-    try:
-        t = crypto.perp_ticker(inst.perp, config.SPOT_TTL)
-    except Exception:
-        return None
-    if not t.get("mark"):
-        return None
-    return {"mark": t["mark"], "symbol": inst.perp, "fetched": t["fetched"], "stale": t["stale"]}
+    fallback = None
+    for venue, symbol, fn in (("Bybit", inst.perp, crypto.perp_ticker), ("Delta India", inst.perp_alt, crypto.delta_perp)):
+        if not symbol:
+            continue
+        try:
+            t = fn(symbol, config.SPOT_TTL)
+        except Exception:
+            continue
+        if not _pos(t.get("mark")):
+            continue
+        out = {"mark": t["mark"], "symbol": symbol, "venue": venue, "fetched": t["fetched"], "stale": t["stale"]}
+        if not t["stale"]:
+            return out
+        fallback = fallback or out
+    return fallback
 
 
 def perp_price(inst: Instrument) -> Optional[float]:
@@ -178,12 +190,18 @@ def _pick_expiry(exps: List[dict], requested: Optional[str], desk: str) -> Tuple
     return exps[0], None, None
 
 
-def _pos(x) -> Optional[float]:
+def _finite(x) -> Optional[float]:
+    """A provider value as a finite float, or None. Feeds do send '-', '' and NaN."""
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if v > 0 else None
+    return v if math.isfinite(v) else None
+
+
+def _pos(x) -> Optional[float]:
+    v = _finite(x)
+    return v if v is not None and v > 0 else None
 
 
 def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes: Dict[float, dict],
@@ -205,7 +223,7 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
     # ATM IV from live data when we have it (median of the 5 nearest strikes)
     if quotes:
         near = sorted(strikes, key=lambda k: abs(k - S))[:5]
-        ivs = [q["iv"] for k in near for q in quotes.get(k, {}).values() if q.get("iv")]
+        ivs = [v for k in near for q in quotes.get(k, {}).values() if (v := _pos(q.get("iv")))]
         if ivs:
             atm_iv = statistics.median(ivs) / 100.0
     atm_iv = atm_iv or 0.2
@@ -232,7 +250,9 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
                 mark, msrc = g["price"], "model"
             # floor at one tick so a buy is never free
             mark = max(_tick(inst.currency, mark), mark)
-            xg = all(q.get(x) is not None for x in ("delta", "gamma", "theta", "vega"))
+            xq = {x: _finite(q.get(x)) for x in ("delta", "gamma", "theta", "vega")}
+            xg = all(v is not None for v in xq.values())
+            chg = _finite(q.get("chg_pct"))
             src = {"mark": msrc, "iv": "exchange" if iv_x else "model", "greeks": "exchange" if xg else "model"}
             for k_, v_ in src.items():
                 counts[k_][v_] = counts[k_].get(v_, 0) + 1
@@ -242,13 +262,13 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
                 "ask": _round(inst.currency, ask),
                 "ltp": _round(inst.currency, ltp),
                 "iv": round(sigma * 100, 2),
-                "delta": round(q["delta"] if xg else g["delta"], 4),
-                "gamma": round(q["gamma"] if xg else g["gamma"], 6),
-                "theta": round(q["theta"] if xg else g["theta"], 4),
-                "vega": round(q["vega"] if xg else g["vega"], 4),
-                "oi": q.get("oi"),
-                "volume": q.get("volume"),
-                "chg_pct": round(q["chg_pct"], 2) if q.get("chg_pct") is not None else None,
+                "delta": round((xq if xg else g)["delta"], 4),
+                "gamma": round((xq if xg else g)["gamma"], 6),
+                "theta": round((xq if xg else g)["theta"], 4),
+                "vega": round((xq if xg else g)["vega"], 4),
+                "oi": _finite(q.get("oi")),
+                "volume": _finite(q.get("volume")),
+                "chg_pct": round(chg, 2) if chg is not None else None,
                 "quoted": bool(bid or ask or ltp or msrc == "exchange"),
                 "src": src,
             }
@@ -327,6 +347,27 @@ def _model_chain(inst, exps, chosen, notes, n_side, step_frac=0.0075) -> dict:
             "live": False, "stale": spot["stale"], "data_time": spot.get("time") or expiry.now_ms()}
 
 
+def _groww_chain(inst, exps, chosen, notes, n_side) -> Optional[dict]:
+    """Live chain from Groww, or None when it is not configured or not answering."""
+    if not groww.enabled():
+        return None
+    try:
+        c = groww.chain(inst.nse or inst.sym, "NSE" if inst.nse else "BSE",
+                        dt.date.fromisoformat(chosen["code"]), config.CHAIN_TTL)
+    except Exception as e:
+        log.info("Groww chain failed for %s: %s", inst.sym, safe_error(e))
+        notes.append("The Groww feed is configured but not answering right now")
+        return None
+    S = c["spot"]
+    if not c["stale"]:
+        _remember(inst.sym, S, "Groww option chain")
+    body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side)
+    spot = {"price": S, "source": "Groww option chain (underlying value)", "stale": c["stale"],
+            "time": c["fetched"], "fetched": c["fetched"]}
+    return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": "Groww", "iv_anchor": None,
+            "source": "Groww option chain", "live": True, "stale": c["stale"], "data_time": c["fetched"]}
+
+
 def _chain_nse(inst, requested, n_side):
     exps, exps_live = _nse_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, "IN")
@@ -346,8 +387,10 @@ def _chain_nse(inst, requested, n_side):
                 "data_time": c.get("as_of") or c["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
     except Exception as e:
         log.info("NSE chain failed for %s: %s", inst.sym, e)
+    res = _groww_chain(inst, exps, chosen, notes, n_side)
+    if not res:
         notes.append("NSE option chain unavailable right now; prices come from the Black-Scholes model")
-    res = _model_chain(inst, exps, chosen, notes, n_side)
+        res = _model_chain(inst, exps, chosen, notes, n_side)
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
@@ -390,7 +433,9 @@ def _chain_crypto(inst, requested, n_side):
 def _chain_calendar_model(inst, requested, n_side):
     exps = _calendar_expiries(inst)
     chosen, rolled, notice = _pick_expiry(exps, requested, inst.desk)
-    res = _model_chain(inst, exps, chosen, [notice] if notice else [], n_side)
+    notes = [notice] if notice else []
+    res = _groww_chain(inst, exps, chosen, notes, n_side) if inst.desk == "IN" else None
+    res = res or _model_chain(inst, exps, chosen, notes, n_side)
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
@@ -415,7 +460,7 @@ def get_chain(inst: Instrument, requested: Optional[str] = None, n_side: int = 2
         "lot": _lot(inst), "spot": res["S"], "spot_source": spot["source"], "spot_time": spot.get("time"),
         "prev_close": prev_close(inst),
         "perp": perp["mark"] if perp else None, "perp_symbol": perp["symbol"] if perp else None,
-        "perp_stale": perp["stale"] if perp else None,
+        "perp_stale": perp["stale"] if perp else None, "perp_venue": perp["venue"] if perp else None,
         "expiries": res["exps"], "expiry": chosen["code"], "expiry_ts": chosen["ts"],
         "expiry_label": chosen["label"], "rolled_from": res["rolled"],
         **body,
@@ -434,12 +479,24 @@ def get_quote(inst: Instrument) -> dict:
     now = expiry.now_ms()
     return {"sym": inst.sym, "spot": spot["price"], "source": spot["source"], "stale": spot["stale"],
             "spot_time": spot.get("time"), "perp": perp["mark"] if perp else None,
-            "perp_stale": perp["stale"] if perp else None, "prev_close": prev_close(inst),
+            "perp_stale": perp["stale"] if perp else None, "perp_venue": perp["venue"] if perp else None,
+            "prev_close": prev_close(inst),
             "session": expiry.session(inst.desk, inst.kind, now), "server_time": now}
 
 
 # ------------------------------------------------------------------ settlement
 FALLBACK_AFTER_MS = 6 * 3600_000  # if no historical print after 6h, settle at last known spot
+
+
+def _expiry_sources(inst: Instrument, ts: int):
+    """(source label, lookup) for the underlying's price at `ts`, in priority order."""
+    if inst.kind == "crypto":
+        yield "Bybit index at expiry", lambda: crypto.index_price_at(f"{inst.sym}USDT", ts)
+    elif inst.kind == "metal":
+        yield "Bybit XAUT index at expiry", lambda: crypto.index_price_at("XAUTUSDT", ts)
+        yield "Yahoo GC=F at expiry", lambda: yahoo.price_at(inst.yahoo, ts)
+    else:
+        yield "Yahoo close at 15:30 IST", lambda: yahoo.price_at(inst.yahoo, ts)
 
 
 def settlement_price(inst: Instrument, expiry_ts: int) -> Optional[Tuple[float, str]]:
@@ -451,25 +508,21 @@ def settlement_price(inst: Instrument, expiry_ts: int) -> Optional[Tuple[float, 
     if now < expiry_ts:
         return None
     price, source = None, ""
-    try:
-        if inst.kind == "crypto":
-            price, source = crypto.index_price_at(f"{inst.sym}USDT", expiry_ts), "Bybit index at expiry"
-        elif inst.kind == "metal":
-            price, source = crypto.index_price_at("XAUTUSDT", expiry_ts), "Bybit XAUT index at expiry"
-            if price is None:
-                price, source = yahoo.price_at(inst.yahoo, expiry_ts), "Yahoo GC=F at expiry"
-        else:
-            price, source = yahoo.price_at(inst.yahoo, expiry_ts), "Yahoo close at 15:30 IST"
-    except Exception as e:  # noqa: BLE001 - any upstream failure just means "try later"
-        log.info("historical settlement lookup failed for %s @%s: %s", inst.sym, expiry_ts, e)
-        price = None
+    for source, lookup in _expiry_sources(inst, expiry_ts):
+        try:
+            price = _pos(lookup())
+        except Exception as e:  # noqa: BLE001 - this source is down: try the next one
+            log.info("settlement lookup (%s) failed for %s @%s: %s", source, inst.sym, expiry_ts, e)
+        if price:
+            break
     if price is None and (now - expiry_ts < 15 * 60_000 or now - expiry_ts > FALLBACK_AFTER_MS):
         try:
             spot = get_spot(inst)
-            price, source = spot["price"], f"spot when settled ({spot['source']})"
+            price, source = _pos(spot["price"]), f"spot when settled ({spot['source']})"
         except NoData:
             price = None
-    if price is None or price <= 0:
+    if price is None:
         return None
-    db.put_settlement(inst.sym, expiry_ts, float(price), source)
-    return float(price), source
+    db.put_settlement(inst.sym, expiry_ts, price, source)
+    row = db.get_settlement(inst.sym, expiry_ts)  # if another thread stored one first, use that one
+    return row["price"], row["source"]

@@ -1,4 +1,5 @@
-"""Crypto & gold venues: Bybit (primary), Deribit (option fallback), Binance (spot fallback).
+"""Crypto & gold venues: Bybit (primary), Deribit (option fallback), Delta Exchange India
+(perpetual mark fallback), Binance (spot fallback).
 
 Bybit v5 public market data gives live option chains for BTC, ETH and SOL with mark price,
 bid/ask, mark IV and Greeks, plus linear perps (incl. XAUTUSDT, a 1-troy-oz gold token).
@@ -12,10 +13,12 @@ from ..net import CACHE, UpstreamError, breaker, get_json
 
 BYBIT = "https://api.bybit.com/v5/market/"
 DERIBIT = "https://www.deribit.com/api/v2/public/"
+DELTA = "https://api.india.delta.exchange/v2/"
 BINANCE = "https://api.binance.com/api/v3/"
 
 _bybit = breaker("bybit", threshold=2, cooldown=60)
 _deribit = breaker("deribit", threshold=2, cooldown=120)
+_delta = breaker("delta", threshold=2, cooldown=120)
 _binance = breaker("binance", threshold=1, cooldown=600)  # often geo-blocked: back off long
 
 
@@ -51,6 +54,18 @@ def perp_ticker(symbol: str, ttl: float) -> dict:
         return {"mark": _f(t.get("markPrice")), "index": _f(t.get("indexPrice")), "last": _f(t.get("lastPrice")),
                 "prev": _f(t.get("prevPrice24h"))}
     hit = CACHE.fetch(("by_perp", symbol), ttl, fetch, stale_ttl=300)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
+
+
+def delta_perp(symbol: str, ttl: float) -> dict:
+    """{'mark', 'fetched' (ms), 'stale'} for a Delta Exchange India perpetual (public, no key)."""
+    def fetch():
+        j = _delta.call(lambda: get_json(DELTA + f"tickers/{symbol}", timeout=6))
+        mark = _f((j.get("result") or {}).get("mark_price"))
+        if not mark or mark <= 0:
+            raise UpstreamError(f"delta: no mark price for {symbol}")
+        return {"mark": mark}
+    hit = CACHE.fetch(("delta_perp", symbol), ttl, fetch, stale_ttl=300)
     return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 

@@ -8,6 +8,7 @@ circuit breaker stops hammering NSE when it blocks us (callers then fall back to
 import csv
 import datetime as dt
 import io
+import re
 import threading
 import time
 from typing import Dict, List, Optional
@@ -15,13 +16,14 @@ from typing import Dict, List, Optional
 import requests
 
 from .. import config
-from ..net import CACHE, UA, UpstreamError, breaker
+from ..net import CACHE, UA, UpstreamError, breaker, session
 
 HOME = "https://www.nseindia.com/option-chain"
 API = "https://www.nseindia.com/api/"
 LOTS_CSV = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
 
 _br = breaker("nse", threshold=2, cooldown=120)
+_archive = breaker("nse-archive", threshold=2, cooldown=600)  # separate host: must not pause the chains
 _lock = threading.Lock()
 _sess: Optional[requests.Session] = None
 _sess_at = 0.0
@@ -136,22 +138,42 @@ def chain(symbol: str, kind: str, expiry: dt.date, ttl: float) -> Dict:
     return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
+_MONTH = re.compile(r"[A-Z]{3}-\d{2}")
+
+
+def parse_lots(text: str) -> Dict[str, float]:
+    """{symbol: lot} from fo_mktlots.csv. Its columns are UNDERLYING, SYMBOL, then one per contract
+    month (DEC-26, JAN-27, ...), nearest first, blank where no contract is listed. Columns are found
+    by their headings, which the file repeats between indices and stocks."""
+    out: Dict[str, float] = {}
+    sym_col, months = None, []
+    for row in csv.reader(io.StringIO(text)):
+        cells = [c.strip().upper() for c in row]
+        if "SYMBOL" in cells:
+            sym_col = cells.index("SYMBOL")
+            months = [i for i, c in enumerate(cells) if _MONTH.fullmatch(c)]
+            continue
+        if sym_col is None or len(cells) <= sym_col or not cells[sym_col]:
+            continue
+        for i in months:
+            lot = cells[i] if i < len(cells) else ""
+            if lot.replace(".", "", 1).isdecimal() and float(lot) > 0:
+                out[cells[sym_col]] = float(lot)
+                break
+    return out
+
+
 def lot_sizes() -> Dict[str, float]:
-    """Official F&O lot sizes for the current month, from NSE's public archive CSV."""
+    """Official F&O lot sizes for the nearest listed month, from NSE's public archive CSV."""
     def fetch():
-        r = requests.get(LOTS_CSV, timeout=10, headers={"User-Agent": UA})
-        r.raise_for_status()
-        out = {}
-        rows = list(csv.reader(io.StringIO(r.text)))
-        for row in rows[1:]:
-            if len(row) < 3:
-                continue
-            sym, lot = row[1].strip(), row[2].strip()
-            if sym and lot.replace(".", "", 1).isdigit():
-                out[sym] = float(lot)
-        if not out:
-            raise UpstreamError("NSE lot file empty")
-        return out
+        def go():
+            r = session().get(LOTS_CSV, timeout=10)
+            r.raise_for_status()
+            out = parse_lots(r.text)
+            if not out:
+                raise UpstreamError("NSE lot file had no usable rows")
+            return out
+        return _archive.call(go)
     if config.DISABLE_NSE:
         return {}
     try:

@@ -41,12 +41,22 @@ START_CAPITAL = {
     "GL": float(os.getenv("START_CAPITAL_USD", "10000")),
 }
 
+# Request limits. A desk with a full 5,000-trade journal is about 2.5 MB of JSON.
+MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", str(64 * 1024)))
+MAX_STATE_BYTES = int(os.getenv("MAX_STATE_BYTES", str(4 * 1024 * 1024)))
+
 # Cache TTLs (seconds)
 CHAIN_TTL = float(os.getenv("CHAIN_TTL", "8"))
 SPOT_TTL = float(os.getenv("SPOT_TTL", "5"))
 
 # Optional free-tier key (not required). If set, Twelve Data is tried for XAU/USD spot first.
 TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+
+# Optional Groww market data (needs `pip install growwapi` and a Groww Live Data plan). Used only to
+# read option chains: SENSEX first, and NSE names when NSE itself is unreachable.
+GROWW_API_KEY = os.getenv("GROWW_API_KEY", "").strip()
+GROWW_API_SECRET = os.getenv("GROWW_API_SECRET", "").strip()
+GROWW_ACCESS_TOKEN = os.getenv("GROWW_ACCESS_TOKEN", "").strip()
 
 # Turn individual upstreams off (e.g. if blocked on your network)
 DISABLE_NSE = env_bool("DISABLE_NSE", False)

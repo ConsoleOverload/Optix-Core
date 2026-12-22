@@ -28,11 +28,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
 CREATE TABLE IF NOT EXISTS portfolios (
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     desk       TEXT NOT NULL,
     state_json TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
+    next_expiry INTEGER,               -- earliest expiry (ms) held or on order; NEVER if none
     PRIMARY KEY (user_id, desk)
 );
 -- one settlement price per underlying per expiry timestamp, so every position on that
@@ -55,6 +57,9 @@ CREATE TABLE IF NOT EXISTS last_prices (
 """
 
 
+NEVER = 2 ** 62  # next_expiry of a desk with nothing that can expire
+
+
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(config.DB_PATH), timeout=10)
     conn.row_factory = sqlite3.Row
@@ -72,6 +77,10 @@ def init() -> None:
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(portfolios)")}
+            if "next_expiry" not in cols:  # database from an older version: NULL = not worked out yet
+                conn.execute("ALTER TABLE portfolios ADD COLUMN next_expiry INTEGER")
+            conn.execute("CREATE INDEX IF NOT EXISTS portfolios_next_expiry ON portfolios(next_expiry)")
             conn.commit()
         finally:
             conn.close()
@@ -103,23 +112,27 @@ def get_portfolio(user_id: int, desk: str) -> Optional[dict]:
     return json.loads(row["state_json"]) if row else None
 
 
-def put_portfolio(user_id: int, desk: str, state: dict) -> None:
+def put_portfolio(user_id: int, desk: str, state: dict, next_expiry: Optional[int] = None) -> None:
+    blob = json.dumps(state, separators=(",", ":"), allow_nan=False)  # NaN/Infinity is not JSON
     with tx() as c:
         c.execute(
-            "INSERT INTO portfolios(user_id, desk, state_json, updated_at) VALUES (?,?,?,?) "
-            "ON CONFLICT(user_id, desk) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at",
-            (user_id, desk, json.dumps(state, separators=(",", ":")), now()))
+            "INSERT INTO portfolios(user_id, desk, state_json, updated_at, next_expiry) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(user_id, desk) DO UPDATE SET state_json=excluded.state_json, "
+            "updated_at=excluded.updated_at, next_expiry=excluded.next_expiry",
+            (user_id, desk, blob, now(), next_expiry))
 
 
-def portfolios_with_open_options() -> list:
+def set_next_expiry(user_id: int, desk: str, next_expiry: int) -> None:
     with tx() as c:
-        rows = c.execute("SELECT user_id, desk, state_json FROM portfolios").fetchall()
-    out = []
-    for r in rows:
-        st = json.loads(r["state_json"])
-        if any(p.get("c") in ("C", "P") for p in st.get("pos") or []) or st.get("pendingOrders"):
-            out.append((r["user_id"], r["desk"], st))
-    return out
+        c.execute("UPDATE portfolios SET next_expiry=? WHERE user_id=? AND desk=?", (next_expiry, user_id, desk))
+
+
+def portfolios_due(now_ms: int) -> list:
+    """(user_id, desk) of every desk holding something that has expired, or not yet indexed."""
+    with tx() as c:
+        rows = c.execute("SELECT user_id, desk FROM portfolios WHERE next_expiry IS NULL OR next_expiry <= ?",
+                         (now_ms,)).fetchall()
+    return [(r["user_id"], r["desk"]) for r in rows]
 
 
 # ---------- prices ----------

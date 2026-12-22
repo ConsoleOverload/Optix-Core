@@ -87,6 +87,7 @@ function renderClosed() {
       ${k('Profit factor', gl > 0 ? (gp / gl).toFixed(2) : gp > 0 ? '∞' : '—', 'Gross profit ÷ gross loss')}
       ${k('Expectancy', money(net / j.length, dk, { sign: true }), 'Average P&amp;L per trade', tone(net))}
       ${k('Average win / loss', `${wins.length ? money(gp / wins.length, dk) : '—'} / ${losses.length ? money(gl / losses.length, dk) : '—'}`)}
+      ${k('Reward to risk', wins.length && losses.length ? ((gp / wins.length) / (gl / losses.length)).toFixed(2) : wins.length ? '∞' : '—', 'Average win ÷ average loss')}
       ${k('Best / worst', `<span class="pos">${money(best.pl, dk, { sign: true })}</span> / <span class="neg">${money(worst.pl, dk, { sign: true })}</span>`, `${esc(contract(best))} / ${esc(contract(worst))}`)}
       ${k('Max drawdown', money(-mdd, dk), 'Largest fall in cumulative realised P&amp;L', mdd > 0 ? 'neg' : '')}
       ${k('Average holding time', held.length ? duration(held.reduce((a, b) => a + b, 0) / held.length) : '—')}

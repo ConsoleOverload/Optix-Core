@@ -84,7 +84,9 @@ export function estFill(u, K, c, exp, expTs, side) {
 
 export const levOf = p => p.lev || +(getPref('lev', '5') || 5);
 
-/** Approximate margin: perps = notional / leverage; short options = SPAN-like, capped by max loss. */
+/** Approximate margin: perps = notional / leverage; short options = SPAN-like, capped by the most the
+ *  position could have to pay out at expiry. Premiums are left out because they are already in cash:
+ *  cash paid plus margin then equals the maximum loss of a defined-risk spread. */
 export function margin(list) {
   let m = 0;
   for (const p of list) if (p.c === 'F') m += Math.abs(p.q) * p.e / levOf(p);
@@ -96,7 +98,7 @@ export function margin(list) {
     const Sx = S.spot[u] || Math.max(...ps.map(p => p.K));
     const span = 0.15 * sh.reduce((a, p) => a - p.q * Math.max(p.K, Sx), 0);
     const far = Sx * 3, pts = [0, ...ps.map(p => p.K), far];
-    const pay = x => ps.reduce((a, p) => a + p.q * (intr(x, p.K, p.c) - p.e), 0);
+    const pay = x => ps.reduce((a, p) => a + p.q * intr(x, p.K, p.c), 0);
     const open = pay(far) - pay(far - 1) < -1e-6;
     m += open ? span : Math.min(span, Math.max(0, -Math.min(...pts.map(pay))));
   }

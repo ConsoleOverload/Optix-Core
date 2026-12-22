@@ -3,7 +3,7 @@ import { S } from './state.js';
 import { save } from './persist.js';
 import { clearJournal } from './trade.js';
 import { dialog, toast } from './ui.js';
-import { $, esc, icon, money, px, qty, tone, contract, shortDate, duration, localDateTime, DESKS, cpLabel, strike } from './util.js';
+import { $, esc, icon, money, px, qty, tone, contract, shortDate, duration, localDateTime, DESKS, cpLabel, strike, safeCell, toCsv } from './util.js';
 
 export const KIND_NAMES = {
   manual: 'Manual exit', exit_all: 'Exit all', stop: 'Stop-loss', target: 'Target',
@@ -110,14 +110,14 @@ function renderRows() {
       <th scope="col">Entry</th><th scope="col">Exit</th>${th('pl', 'P&amp;L')}${th('held', 'Held')}
       <th class="l" scope="col">How it ended</th><th class="l" scope="col">Your note</th></tr></thead><tbody>
     ${shown.map(({ x, idx }) => {
-      const kind = classify(x);
+      const kind = classify(x), why = String(x.n || '');
       return `<tr><td class="l">${esc(localDateTime(x.t1))}</td>
         <td class="l"><div class="contract"><b>${esc(contract(x))}</b>${x.c === 'F' ? '<span class="pill">Perp</span>' : x.exp ? `<span class="pill">${esc(shortDate(x.exp))}</span>` : ''}</div></td>
         <td class="c"><span class="tag-side ${x.q > 0 ? 'buy' : 'sell'}">${x.q > 0 ? 'BUY' : 'SELL'}</span></td>
         <td>${qty(x.q, dk)}</td><td>${px(x.e, dk)}</td><td>${px(x.x, dk)}</td>
         <td class="${tone(x.pl)}">${money(x.pl, dk, { sign: true })}</td><td>${x.t0 ? duration(x.t1 - x.t0) : '—'}</td>
         <td class="l"><span class="badge ${kind.startsWith('expired') ? 'brass' : kind === 'stop' ? 'neg' : kind === 'target' ? 'pos' : ''}">${KIND_NAMES[kind]}</span>
-          ${x.n && !/^(manual exit|exit all)$/i.test(x.n) ? `<span class="sub-line" title="${esc(x.n)}">${esc(x.n.length > 70 ? x.n.slice(0, 68) + '…' : x.n)}</span>` : ''}</td>
+          ${why && !/^(manual exit|exit all)$/i.test(why) ? `<span class="sub-line" title="${esc(why)}">${esc(why.length > 70 ? why.slice(0, 68) + '…' : why)}</span>` : ''}</td>
         <td class="l"><label class="sr-only" for="jn-${idx}">Note for ${esc(contract(x))}</label>
           <input class="input sm note-in" id="jn-${idx}" data-jnote="${idx}" maxlength="200" value="${esc(x.note || '')}" placeholder="Add a note"></td></tr>`;
     }).join('')}</tbody></table></div>
@@ -162,16 +162,26 @@ async function clearFlow(dk) {
 }
 
 // ------------------------------------------------------------------ export (xlsx, falling back to csv)
+const SHEETJS = {
+  src: 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
+  integrity: 'sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT',
+};
+let sheetJs = null;
+/** Load the Excel writer once, on first export. The browser rejects it if a byte has changed. */
 function loadSheetJs() {
-  if (window.XLSX) return Promise.resolve(window.XLSX);
-  return new Promise((resolve, reject) => {
+  if (sheetJs) return sheetJs;
+  sheetJs = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
-    s.onload = () => (window.XLSX ? resolve(window.XLSX) : reject(new Error('unavailable')));
-    s.onerror = () => reject(new Error('unavailable'));
+    const fail = why => { clearTimeout(timer); s.remove(); sheetJs = null; reject(new Error(why)); };
+    const timer = setTimeout(() => fail('timeout'), 8000);
+    s.src = SHEETJS.src;
+    s.integrity = SHEETJS.integrity;
+    s.crossOrigin = 'anonymous';
+    s.onload = () => { if (!window.XLSX) return fail('unavailable'); clearTimeout(timer); resolve(window.XLSX); };
+    s.onerror = () => fail('unavailable');
     document.head.appendChild(s);
-    setTimeout(() => reject(new Error('timeout')), 8000);
   });
+  return sheetJs;
 }
 
 async function exportRows(dk, list) {
@@ -188,12 +198,11 @@ async function exportRows(dk, list) {
   try {
     const X = await loadSheetJs();
     const wb = X.utils.book_new();
-    X.utils.book_append_sheet(wb, X.utils.json_to_sheet(rows), 'Journal');
+    const safe = rows.map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, safeCell(v)])));
+    X.utils.book_append_sheet(wb, X.utils.json_to_sheet(safe), 'Journal');
     blob = new Blob([X.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   } catch {
-    const keys = Object.keys(rows[0]);
-    const csv = [keys.join(','), ...rows.map(r => keys.map(k => `"${String(r[k]).replace(/"/g, '""')}"`).join(','))].join('\r\n');
-    blob = new Blob(['﻿' + csv], { type: 'text/csv' });
+    blob = new Blob(['\ufeff' + toCsv(rows)], { type: 'text/csv' });
     name = name.replace('.xlsx', '.csv');
   }
   const a = document.createElement('a');

@@ -24,7 +24,9 @@ class Instrument:
     calendar: str = "nse_monthly"    # expiry calendar used when no live expiry list exists
     tv: str = ""                     # TradingView symbol for the chart
     perp: Optional[str] = None       # Bybit linear perp symbol (enables futures ticket)
+    perp_alt: Optional[str] = None   # the same perp on Delta India, used when Bybit is down
     aliases: list = field(default_factory=list)
+    charts: list = field(default_factory=list)  # other TradingView charts to offer: [symbol, label]
 
     def public(self) -> dict:
         d = asdict(self)
@@ -35,25 +37,31 @@ class Instrument:
 
 INDICES = [
     Instrument("NIFTY", "Nifty 50", "Indices", "IN", "INR", "index", 65, 50, "^NSEI", "NIFTY", "Indices",
-               "nse_nifty", "NSE:NIFTY", aliases=["NIFTY 50", "NIFTY50"]),
+               "nse_nifty", "NSE:NIFTY", aliases=["NIFTY 50", "NIFTY50"],
+               charts=[["NSEIX:NIFTY1!", "Gift Nifty futures"], ["BSE:NIFTYBEES", "Nifty ETF (BSE)"]]),
     Instrument("BANKNIFTY", "Nifty Bank", "Indices", "IN", "INR", "index", 30, 100, "^NSEBANK", "BANKNIFTY",
-               "Indices", "nse_monthly", "NSE:BANKNIFTY", aliases=["BANK NIFTY"]),
+               "Indices", "nse_monthly", "NSE:BANKNIFTY", aliases=["BANK NIFTY"],
+               charts=[["NSEIX:BANKNIFTY1!", "Gift Bank Nifty futures"], ["BSE:BANKBEES", "Bank ETF (BSE)"]]),
     Instrument("FINNIFTY", "Nifty Financial Services", "Indices", "IN", "INR", "index", 60, 50,
                "NIFTY_FIN_SERVICE.NS", "FINNIFTY", "Indices", "nse_monthly", "NSE:CNXFINANCE",
                aliases=["FIN NIFTY"]),
     Instrument("SENSEX", "BSE Sensex", "Indices", "IN", "INR", "index", 20, 100, "^BSESN", None, "Indices",
-               "bse_sensex", "BSE:SENSEX"),
+               "bse_sensex", "BSE:SENSEX", charts=[["BSE:BANKEX", "BSE Bankex"], ["BSE:SENSEXBEES", "Sensex ETF"]]),
 ]
 
 GLOBAL = [
     Instrument("SOL", "Solana / USD", "Global", "GL", "USD", "crypto", 1, 0, "SOL-USD", calendar="crypto",
-               tv="BYBIT:SOLUSDT", perp="SOLUSDT", aliases=["SOLANA", "SOLUSD"]),
+               tv="BYBIT:SOLUSDT", perp="SOLUSDT", perp_alt="SOLUSD", aliases=["SOLANA", "SOLUSD"],
+               charts=[["BINANCE:SOLUSDT", "Binance SOL/USDT"], ["COINBASE:SOLUSD", "Coinbase SOL/USD"]]),
     Instrument("XAUUSD", "Gold spot / USD (per troy oz)", "Global", "GL", "USD", "metal", 1, 25, "GC=F",
-               calendar="gold", tv="OANDA:XAUUSD", perp="XAUTUSDT", aliases=["GOLD", "XAU"]),
+               calendar="gold", tv="OANDA:XAUUSD", perp="XAUTUSDT", perp_alt="XAUTUSD", aliases=["GOLD", "XAU"],
+               charts=[["TVC:GOLD", "Gold spot (TVC)"], ["COMEX:GC1!", "Gold futures"]]),
     Instrument("BTC", "Bitcoin / USD", "Global", "GL", "USD", "crypto", 0.01, 0, "BTC-USD", calendar="crypto",
-               tv="BYBIT:BTCUSDT", perp="BTCUSDT", aliases=["BITCOIN"]),
+               tv="BYBIT:BTCUSDT", perp="BTCUSDT", perp_alt="BTCUSD", aliases=["BITCOIN"],
+               charts=[["COINBASE:BTCUSD", "Coinbase BTC/USD"], ["INDEX:BTCUSD", "BTC index"]]),
     Instrument("ETH", "Ethereum / USD", "Global", "GL", "USD", "crypto", 0.1, 0, "ETH-USD", calendar="crypto",
-               tv="BYBIT:ETHUSDT", perp="ETHUSDT", aliases=["ETHEREUM"]),
+               tv="BYBIT:ETHUSDT", perp="ETHUSDT", perp_alt="ETHUSD", aliases=["ETHEREUM"],
+               charts=[["COINBASE:ETHUSD", "Coinbase ETH/USD"], ["BINANCE:ETHUSDT", "Binance ETH/USDT"]]),
 ]
 
 # (NSE symbol, company name, fallback lot size)
@@ -88,7 +96,7 @@ NIFTY50 = [
 STOCKS = [
     Instrument(s, n, "Nifty 50", "IN", "INR", "stock", lot, 0, f"{s}.NS", s, "Equity", "nse_monthly",
                f"NSE:{s.replace('&', '_').replace('-', '_')}",
-               aliases=[f"{s}.NS"])
+               aliases=[f"{s}.NS"], charts=[[f"BSE:{s.replace('&', '_').replace('-', '_')}", f"{s} on BSE"]])
     for s, n, lot in NIFTY50
 ]
 

@@ -2,8 +2,8 @@
 import { S, on, getPref, setPref, curDesk, emit } from './state.js';
 import { api, serverNow } from './api.js';
 import { deskMetrics, margin } from './pricing.js';
-import { pollActive, pollAux, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
-import { flushSaves, retrySaves, saveOnUnload, announce, showUnseenNotices, recordEquity } from './persist.js';
+import { pollActive, pollAux, pollingPaused, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
+import { flushSaves, retrySaves, hasUnsaved, isLeaving, saveOnUnload, announce, showUnseenNotices, recordEquity } from './persist.js';
 import { checkTriggers, resetDesk, setStartCapital } from './trade.js';
 import { initPicker, setPickerLabel } from './picker.js';
 import { initTerminal, selectInstrument, renderTerminal, onChainData, tickTerminal, renderWorkspace, updateChart } from './terminal.js';
@@ -95,7 +95,7 @@ function renderFeedPop() {
       <dt>Refresh</dt><dd>Polled every ${POLL_ACTIVE_MS / 1000} s (server cache up to 8 s). Not a tick-by-tick stream.</dd>
     </dl>${st.err ? `<p class="pop-note neg">Last refresh failed: ${esc(st.err.msg)}</p>` : ''}` : ''}
     <div class="provider-list" aria-label="Data providers">${prov}</div>
-    <p class="pop-note">Public, no-key feeds: NSE, Yahoo Finance, Bybit, Deribit and Binance. Providers that fail are paused briefly and retried.</p>`;
+    <p class="pop-note">Public, no-key feeds: NSE, Yahoo Finance, Bybit, Deribit, Delta India and Binance. Providers that fail are paused briefly and retried.</p>`;
 }
 
 function updateWallet() {
@@ -135,6 +135,11 @@ function renderAccount() {
 async function accountAction(act) {
   if (act === 'logout') {
     await flushSaves().catch(() => {});
+    if (hasUnsaved() && !(await dialog({
+      title: 'Sign out without saving?',
+      body: '<p>Your latest changes have not reached the server, and signing out now would lose them.</p>',
+      confirm: 'Sign out anyway', cancel: 'Stay signed in', tone: 'danger', focus: 'cancel', returnFocus: $('#acctBtn'),
+    }))) return;
     try { await api('POST', '/api/auth/logout'); } finally { location.href = '/login'; }
   } else if (act === 'upgrade') upgradeFlow();
   else if (act === 'capital') capitalFlow();
@@ -146,7 +151,7 @@ function upgradeFlow() {
     title: 'Save your demo account',
     body: `<p>Choose a username and password to keep this demo's balances, positions and journal. You can then sign in from any browser that can reach this Paper Desk server.</p>
       <label class="field mt">Username or email<input class="input" name="username" autocomplete="username" required minlength="3" maxlength="64"></label>
-      <label class="field">Password<input class="input" name="password" type="password" autocomplete="new-password" required minlength="8">
+      <label class="field">Password<input class="input" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="256">
         <span class="field-hint">At least 8 characters.</span></label>`,
     confirm: 'Save account', focus: 'first', returnFocus: $('#acctBtn'),
     onSubmit: async fd => {
@@ -267,8 +272,11 @@ async function boot() {
 
   pollActive();
   pollAux();
-  setInterval(pollActive, POLL_ACTIVE_MS);
-  setInterval(pollAux, POLL_AUX_MS);
+  setInterval(() => { if (!pollingPaused()) pollActive(); }, POLL_ACTIVE_MS);
+  setInterval(() => { if (!pollingPaused()) pollAux(); }, POLL_AUX_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { pollActive(); pollAux(); } else if (!isLeaving()) flushSaves();
+  });
   setInterval(() => {
     checkTriggers();
     tickTerminal();
@@ -278,9 +286,9 @@ async function boot() {
     if (S.view === 'portfolio') updatePortfolio();
   }, 1000);
   setTimeout(() => ['IN', 'GL'].forEach(dk => recordEquity(dk)), 12000);
-  setInterval(() => ['IN', 'GL'].forEach(dk => recordEquity(dk)), 60000);
+  setInterval(() => { if (!pollingPaused()) ['IN', 'GL'].forEach(dk => recordEquity(dk)); }, 60000);
   window.addEventListener('pagehide', saveOnUnload);
-  window.addEventListener('beforeunload', saveOnUnload);
+  window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });   // back/forward cache
   emit('ready');
 }
 
