@@ -78,20 +78,40 @@
         <input class="input" id="username" name="username" required minlength="3" maxlength="64" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="usernameErr">
         <p class="field-err" id="usernameErr"></p>
       </div>
+      <div class="fgroup" id="recoveryRow" hidden>
+        <label for="recovery">Recovery code</label>
+        <input class="input" id="recovery" name="recovery" maxlength="40" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX">
+        <p class="field-hint">You were given this when you made the account. Without it a forgotten password cannot be reset.</p>
+      </div>
       <div class="fgroup">
-        <label for="password">Password</label>
+        <label for="password" id="passwordLabel">Password</label>
         <div class="pw">
           <input class="input" id="password" name="password" type="password" required minlength="8" maxlength="256" autocomplete="current-password" aria-describedby="passwordHint capsHint passwordErr">
           <button type="button" class="icon-btn sm" id="showPw" aria-pressed="false" aria-label="Show password"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg></button>
         </div>
-        <p class="field-hint" id="passwordHint" hidden>Use at least 8 characters.</p>
+        <p class="field-hint" id="passwordHint" hidden>At least 8 characters. Three or four unrelated words work well.</p>
         <p class="field-hint" id="capsHint" hidden>Caps Lock is on.</p>
         <p class="field-err" id="passwordErr"></p>
+      </div>
+      <div class="fgroup" id="codeRow" hidden>
+        <label for="code">6-digit code from your authenticator app</label>
+        <input class="input" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8">
+      </div>
+      <div class="auth-row" id="signinRow">
+        <label class="check"><input type="checkbox" id="remember" checked> Keep me signed in</label>
+        <button type="button" class="btn-link" id="forgotBtn">Forgot password?</button>
       </div>
       <div class="form-alert" id="formErr" role="alert"></div>
       <button class="btn btn-primary btn-lg btn-block" id="submitBtn" type="submit">Sign in</button>
     </form>
 
+    <section id="codePanel" hidden aria-labelledby="cpH">
+      <h2 id="cpH" tabindex="-1">Save your recovery code</h2>
+      <p class="sub">If you forget your password, this code is the only way back in. Write it down or put it in your password manager. It will not be shown again.</p>
+      <p class="code-box" id="cpCode"></p>
+      <button type="button" class="btn btn-secondary" id="cpCopy">Copy code</button>
+      <button type="button" class="btn btn-primary btn-lg btn-block mt" id="cpGo">I have saved it, continue</button>
+    </section>
     <div class="divider" aria-hidden="true">or</div>
     <button type="button" class="demo-btn" id="demoBtn">
       <span class="ic-wrap" aria-hidden="true"><svg class="ic" aria-hidden="true"><use href="#i-bolt"/></svg></span>

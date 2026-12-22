@@ -5,21 +5,31 @@ Pages
   GET  /                           trading app (redirects to /login without a session)
 Market data (public, no login needed)
   GET  /api/config                 starting capital per desk (shown on the sign-in page)
-  GET  /api/instruments            indices, global assets and the Nifty 50, for the selector
+  GET  /api/instruments            indices, global assets and the Nifty 50, charge rates, features switched on
   GET  /api/chain?sym=&expiry=     spot, expiries and a full option chain with Greeks
   GET  /api/quote?sym=             spot (and perp mark where available)
   GET  /api/health                 upstream provider status
 Account (login required)
-  POST /api/auth/signup|login|guest|logout|upgrade,  GET /api/auth/me
-  GET  /api/portfolio              both desks (expired contracts settled on read)
-  PUT  /api/portfolio/{desk}       save a desk (expired contracts settled on write)
-  POST /api/portfolio/settle       force a settlement pass now
+  POST /api/auth/signup|login|guest|reset|logout|upgrade,  GET /api/auth/me
+  GET  /api/account                profile, signed-in devices, recent activity
+  POST /api/account/profile|password|recovery|two-step/start|enable|disable|sessions/end|delete
+  GET  /api/account/export         everything stored for the account, as JSON
+Trading (login required; the server prices and checks everything)
+  GET  /api/portfolio              both desks
+  POST /api/orders                 market or limit order        /api/orders/cancel
+  POST /api/positions/exit         all or part of a position    /api/positions/levels
+  POST /api/alerts, /api/journal, /api/desk (reset, capital, charges, risk rules), /api/import
+  *    /api/replay/...             practice on past sessions: start, the clock, and the same commands
   GET  /api/sync?IN=&GL=           desks whose revision differs from the one given
+
+Requests that only read the database are answered on the event loop: such a read takes microseconds.
+Whatever can wait for an exchange runs in one of two thread pools, one for market data and one for
+commands, so a hanging exchange cannot hold up anything else.
 """
 import asyncio
-import hashlib
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from typing import Optional
 
@@ -27,17 +37,26 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Respo
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app import assets, auth, config, costs, db, engine, expiry, market, portfolio
+from app import assets, auth, config, costs, db, desk, engine, expiry, ledger, market, portfolio, replay, shared, tape
 from app.instruments import ALL, resolve
 from app.net import BREAKERS
-from app.providers import groww
+from app.providers import groww, nse
 from app.security import Guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("paperdesk")
+COMMANDS = ThreadPoolExecutor(max_workers=24, thread_name_prefix="command")
+
+
+async def _in(pool: ThreadPoolExecutor, fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+
+
+def _json(text: str) -> Response:
+    """A response that is JSON already."""
+    return Response(text, media_type="application/json")
 
 
 async def _every(seconds: float, name: str, job):
@@ -51,11 +70,28 @@ async def _every(seconds: float, name: str, job):
         await asyncio.sleep(seconds)
 
 
+def _warm_up() -> None:
+    insts = [i for i in map(resolve, config.WARM_SYMBOLS) if i]
+    for inst in insts:
+        with suppress(Exception):      # a feed that is down is reported when somebody asks for it
+            market.get_chain(inst)
+    if any(i.nse for i in insts):
+        with suppress(Exception):
+            nse.contract_info("RELIANCE", True)      # the monthly expiries every stock shares
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init()
+    assets.site()
+    shared.POOL.submit(_warm_up)
     tasks = [asyncio.create_task(_every(config.SETTLE_LOOP_SECONDS, "settlement", portfolio.settle_all)),
-             asyncio.create_task(_every(config.ORDER_LOOP_SECONDS, "orders", engine.run_once))]
+             asyncio.create_task(_every(config.ORDER_LOOP_SECONDS, "orders", engine.run_once)),
+             asyncio.create_task(_every(300, "equity", desk.record_all)),
+             asyncio.create_task(_every(60, "tape", tape.record_once)),
+             asyncio.create_task(_every(21_600, "tape clean-up", tape.purge)),
+             asyncio.create_task(_every(3600, "session clean-up", db.purge_sessions)),
+             asyncio.create_task(_every(3600, "demo clean-up", auth.purge_guests))]
     try:
         yield
     finally:
@@ -64,20 +100,21 @@ async def lifespan(_app: FastAPI):
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        db.close()
 
 
 # the interactive API docs are off: they would publish the whole API surface to anyone who can connect
 app = FastAPI(title="Paper Desk", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(Guard)  # same-origin writes, body size limits, security headers
 app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
-app.mount("/s", assets.Versioned(directory=str(config.STATIC_DIR)), name="versioned")
-app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static")
+app.add_route("/s/{version}/{path:path}", assets.serve)
+app.add_route("/static/{path:path}", assets.serve)
 
 
 @app.exception_handler(auth.AuthError)
 async def _auth_err(_req, exc: auth.AuthError):
     headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
-    return JSONResponse({"error": str(exc)}, status_code=exc.status, headers=headers)
+    return JSONResponse({"error": str(exc), **({"need": exc.need} if exc.need else {})}, status_code=exc.status, headers=headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -88,9 +125,9 @@ async def _bad_request(_req, exc: RequestValidationError):
                         status_code=422)
 
 
-@app.exception_handler(portfolio.Conflict)
-async def _conflict(_req, exc: portfolio.Conflict):
-    return JSONResponse({"error": str(exc), "state": exc.state, "server_time": expiry.now_ms()}, status_code=409)
+@app.exception_handler(market.NoData)
+async def _no_data(_req, exc: market.NoData):
+    return JSONResponse({"error": str(exc)}, status_code=503)
 
 
 @app.exception_handler(portfolio.StateError)
@@ -98,10 +135,12 @@ async def _state_err(_req, exc: portfolio.StateError):
     return JSONResponse({"error": str(exc)}, status_code=422)
 
 
-def require_user(request: Request) -> dict:
-    user = auth.current_user(request)
+async def require_user(request: Request) -> dict:
+    user, due = auth.look_up(request)
     if not user:
         raise HTTPException(status_code=401, detail="login required")
+    if due:
+        await run_in_threadpool(auth.note_use, request)      # a write, so not on the event loop
     return user
 
 
@@ -110,14 +149,14 @@ def require_user(request: Request) -> dict:
 def index(request: Request):
     if not auth.current_user(request):
         return RedirectResponse("/login", status_code=303)
-    return assets.page("index.html")
+    return assets.page(request, "index.html")
 
 
 @app.get("/login", include_in_schema=False)
 def login_page(request: Request):
     if auth.current_user(request):
         return RedirectResponse("/", status_code=303)
-    return assets.page("login.html")
+    return assets.page(request, "login.html")
 
 
 # ------------------------------------------------------------------ market data
@@ -127,9 +166,12 @@ def public_config():
             "server_time": expiry.now_ms()}
 
 
+INSTRUMENTS = db.dumps({"instruments": [i.public() for i in ALL], "costs": costs.RATES, "features": config.FEATURES})      # never changes while running
+
+
 @app.get("/api/instruments")
-def instruments():
-    return {"instruments": [i.public() for i in ALL], "costs": costs.RATES}
+async def instruments():
+    return _json(INSTRUMENTS)
 
 
 def _inst(sym: str):
@@ -149,29 +191,47 @@ def _strikes(text: str) -> tuple:
     return tuple(sorted(out))
 
 
+def _answer(request: Request, a: shared.Answer, have: str) -> Response:
+    ending = f'"server_time":{expiry.now_ms()}}}'
+    if have == a.v:
+        return _json('{"same":true,' + ending)
+    zipped = "gzip" in request.headers.get("accept-encoding", "")
+    return Response(a.body(ending.encode(), zipped), media_type="application/json",
+                    headers={"Vary": "Accept-Encoding", **({"Content-Encoding": "gzip"} if zipped else {})})
+
+
 @app.get("/api/chain")
-def chain(sym: str = Query(..., max_length=32), expiry: Optional[str] = Query(None, max_length=16),
-          strikes: int = Query(20, ge=5, le=60), ks: str = Query("", max_length=600), have: str = Query("", max_length=16)):
+async def chain(request: Request, sym: str = Query(..., max_length=32), expiry: Optional[str] = Query(None, max_length=16),
+                strikes: int = Query(20, ge=5, le=60), ks: str = Query("", max_length=600), have: str = Query("", max_length=16)):
     """ks: comma-separated strikes to include even when they are outside the window around spot.
     have: the `v` of the chain the browser holds. If nothing has changed the answer is just {same: true}."""
     inst = _inst(sym)
     try:
-        data = market.get_chain(inst, expiry, strikes, extra=_strikes(ks))
+        return _answer(request, await shared.CHAINS.get(inst.sym, expiry, strikes, _strikes(ks)), have)
     except market.NoData as e:
         return JSONResponse({"error": str(e), "sym": inst.sym}, status_code=503)
-    now = data.pop("server_time")
-    text = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    v = hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:12]
-    if have == v:
-        return {"same": True, "server_time": now}
-    return Response(f'{text[:-1]},"v":"{v}","server_time":{now}}}', media_type="application/json")
+
+
+# near the top because it is asked for most often, and routes are tried in order
+@app.get("/api/sync")
+async def sync(IN: int = Query(-1), GL: int = Query(-1), hIN: str = Query("", max_length=60), hGL: str = Query("", max_length=60),
+               settle: bool = Query(False), user: dict = Depends(require_user)):
+    """What changed on the server since the browser last looked: usually nothing. settle: also settle
+    contracts that have just expired."""
+    book, have, held = desk.Live(user["id"]), {"IN": IN, "GL": GL}, {"IN": hIN, "GL": hGL}
+    if settle:
+        await _in(COMMANDS, lambda: [book.state(d) for d in portfolio.DESKS])
+    changed = {d: held[d] for d, rev in db.revisions(user["id"]).items() if d in held and rev != have[d]}
+    if changed:
+        return _json(await _in(COMMANDS, desk.views, book, changed))
+    return _json(f'{{"portfolios":{{}},"server_time":{expiry.now_ms()}}}')
 
 
 @app.get("/api/quote")
-def quote(sym: str = Query(..., max_length=32)):
+async def quote(sym: str = Query(..., max_length=32)):
     inst = _inst(sym)
     try:
-        return market.get_quote(inst)
+        return await _in(shared.POOL, market.get_quote, inst)
     except market.NoData as e:
         return JSONResponse({"error": str(e), "sym": inst.sym}, status_code=503)
 
@@ -191,37 +251,52 @@ def _creds(body: dict):
     return str(body.get("username", "")), str(body.get("password", "")), str(body.get("display_name", ""))
 
 
+def _split(user: dict) -> dict:
+    """{user, recovery_code}: the code is shown once and is not part of the user."""
+    return {"user": {k: v for k, v in user.items() if k != "recovery_code"}, "recovery_code": user.get("recovery_code")}
+
+
 @app.post("/api/auth/signup")
 def signup(request: Request, response: Response, body: dict = Body(...)):
     auth.limit("signup", _ip(request))
     u, p, d = _creds(body)
     user = auth.signup(u, p, d)
-    auth.start_session(response, user["id"])
-    return {"user": user}
+    auth.start_session(response, user["id"], request, body.get("remember") is not False, "created")
+    return _split(user)
 
 
 @app.post("/api/auth/login")
 def login(request: Request, response: Response, body: dict = Body(...)):
     auth.limit("login", _ip(request))
     u, p, _ = _creds(body)
-    user = auth.login(u, p, _ip(request))
-    auth.start_session(response, user["id"])
+    user = auth.login(u, p, _ip(request), str(body.get("code") or ""))
+    auth.start_session(response, user["id"], request, body.get("remember") is not False)
     return {"user": user}
+
+
+@app.post("/api/auth/reset")
+def reset_password(request: Request, response: Response, body: dict = Body(...)):
+    auth.limit("reset", _ip(request))
+    user = auth.reset_password(str(body.get("username", "")), str(body.get("recovery_code", "")), str(body.get("password", "")), _ip(request))
+    auth.start_session(response, user["id"], request, True, "")
+    return _split(user)
 
 
 @app.post("/api/auth/guest")
 def guest(request: Request, response: Response):
     auth.limit("guest", _ip(request))
     user = auth.create_guest()
-    auth.start_session(response, user["id"])
+    auth.start_session(response, user["id"], request, True, "created")
     return {"user": user}
 
 
 @app.post("/api/auth/upgrade")
-def upgrade(request: Request, body: dict = Body(...), user: dict = Depends(require_user)):
+def upgrade(request: Request, response: Response, body: dict = Body(...), user: dict = Depends(require_user)):
     auth.limit("upgrade", _ip(request))
     u, p, d = _creds(body)
-    return {"user": auth.upgrade_guest(user["id"], u, p, d)}
+    new = auth.upgrade_guest(user["id"], u, p, d)
+    auth.start_session(response, user["id"], request, True, "upgraded")      # new rights, new token
+    return _split(new)
 
 
 @app.post("/api/auth/logout")
@@ -232,38 +307,157 @@ def logout(request: Request, response: Response):
 
 @app.get("/api/auth/me")
 def me(user: dict = Depends(require_user)):
-    return {"user": user, "start_capital": config.START_CAPITAL}
+    practice = next((s for s in replay.sessions(user["id"]) if s["open"]), None) if config.FEATURES["replay"] else None
+    return {"user": user, "start_capital": config.START_CAPITAL, "practice": practice}
+
+
+# ------------------------------------------------------------------ account
+# Which account is always taken from the session, never from the request.
+def account_user(request: Request, user: dict = Depends(require_user)) -> dict:
+    auth.limit("account", _ip(request))
+    return user
+
+
+@app.get("/api/account")
+def account(request: Request, user: dict = Depends(require_user)):
+    return auth.overview(user["id"], auth.session_hash(request))
+
+
+@app.post("/api/account/profile")
+def profile(request: Request, body: dict = Body(...), user: dict = Depends(account_user)):
+    return {"user": auth.update_profile(user["id"], body, _ip(request))}
+
+
+@app.post("/api/account/password")
+def change_password(request: Request, response: Response, body: dict = Body(...), user: dict = Depends(account_user)):
+    auth.change_password(user["id"], body.get("password"), str(body.get("new_password", "")), _ip(request))
+    session = auth.start_session(response, user["id"], request, True, "")
+    ended = auth.end_sessions(user["id"], session)
+    return {"ok": True, "signed_out": ended}
+
+
+@app.post("/api/account/recovery")
+def recovery(request: Request, body: dict = Body(...), user: dict = Depends(account_user)):
+    return {"recovery_code": auth.renew_recovery(user["id"], body.get("password"), _ip(request))}
+
+
+@app.post("/api/account/two-step/start")
+def two_step_start(request: Request, body: dict = Body(...), user: dict = Depends(account_user)):
+    return auth.totp_start(user["id"], body.get("password"), _ip(request))
+
+
+@app.post("/api/account/two-step/enable")
+def two_step_enable(request: Request, body: dict = Body(...), user: dict = Depends(account_user)):
+    auth.totp_enable(user["id"], str(body.get("code") or ""), _ip(request))
+    return {"ok": True, "signed_out": auth.end_sessions(user["id"], auth.session_hash(request))}
+
+
+@app.post("/api/account/two-step/disable")
+def two_step_disable(request: Request, body: dict = Body(...), user: dict = Depends(account_user)):
+    auth.totp_disable(user["id"], body.get("password"), _ip(request))
+    return {"ok": True}
+
+
+@app.post("/api/account/sessions/end")
+def end_sessions(request: Request, body: dict = Body(...), user: dict = Depends(account_user)):
+    """{id} ends one other session, {all: true} every other one."""
+    only = None if body.get("all") is True else portfolio._int(body.get("id"), "session")
+    n = auth.end_sessions(user["id"], auth.session_hash(request), only)
+    if n:
+        auth.event(user["id"], "sessions_ended", _ip(request))
+    return {"ended": n}
+
+
+@app.get("/api/account/export")
+def export_account(request: Request, user: dict = Depends(account_user)):
+    data = {"exported_at": expiry.now_ms(), "account": auth.overview(user["id"], auth.session_hash(request)),
+            "desks": {d: portfolio.load(user["id"], d) for d in portfolio.DESKS}, "practice": replay.export(user["id"]),
+            "ledger": {d: [{"entry": t, "hash": h} for t, h in ledger.rows(user["id"], d)] for d in portfolio.DESKS}}
+    return Response(json.dumps(data, ensure_ascii=False, indent=1), media_type="application/json",
+                    headers={"Content-Disposition": 'attachment; filename="paper-desk-account.json"'})
+
+
+@app.post("/api/account/delete")
+def delete_account(request: Request, response: Response, body: dict = Body(...), user: dict = Depends(account_user)):
+    auth.delete_account(user["id"], body.get("password"), str(body.get("confirm") or ""), _ip(request))
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ portfolio
 @app.get("/api/portfolio")
-def get_portfolios(user: dict = Depends(require_user)):
-    out, events = {}, []
-    for desk in portfolio.DESKS:
-        out[desk], ev = portfolio.load(user["id"], desk)
-        events += ev
-    return {"portfolios": out, "events": events, "server_time": expiry.now_ms()}
+async def get_portfolios(user: dict = Depends(require_user)):
+    return _json(await _in(COMMANDS, desk.views, desk.Live(user["id"]), dict.fromkeys(portfolio.DESKS, "")))
 
 
-@app.put("/api/portfolio/{desk}")
-def put_portfolio(desk: str, body: dict = Body(...), user: dict = Depends(require_user)):
-    if desk not in portfolio.DESKS:
-        raise HTTPException(status_code=404, detail="unknown desk")
-    keep = tuple(k for k in portfolio.HISTORY if k not in body)
-    state, events = portfolio.save(user["id"], desk, body, keep)
-    if keep and not events:      # the client has these already
-        state = {k: v for k, v in state.items() if k not in keep}
-    return {"state": state, "events": events, "server_time": expiry.now_ms()}
+# every command: {desk, h, key, ...} -> {state, message, ...}; see app/desk.py
+COMMAND_PATHS = {"/orders": desk.order, "/orders/cancel": desk.cancel, "/positions/exit": desk.exit_positions, "/positions/levels": desk.levels,
+                 "/alerts": desk.alert, "/journal": desk.journal, "/desk": desk.settings, "/import": desk.import_old}
 
 
-@app.get("/api/sync")
-def sync(IN: int = Query(-1), GL: int = Query(-1), user: dict = Depends(require_user)):
-    """What changed on the server since the browser last looked: usually nothing."""
-    have, revs = {"IN": IN, "GL": GL}, db.revisions(user["id"])
-    changed = {d: portfolio.load(user["id"], d)[0] for d in portfolio.DESKS if d in revs and revs[d] != have[d]}
-    return {"portfolios": changed, "server_time": expiry.now_ms()}
+def _post(path: str, pool: ThreadPoolExecutor, fn):
+    """fn(user id, body) -> JSON text"""
+    async def handler(body: dict = Body(...), user: dict = Depends(require_user)):
+        return _json(await _in(pool, fn, user["id"], body))
+    app.post(path)(handler)
 
 
-@app.post("/api/portfolio/settle")
-def settle_now(user: dict = Depends(require_user)):
-    return get_portfolios(user)
+for _path, _fn in COMMAND_PATHS.items():
+    _post("/api" + _path, COMMANDS, lambda uid, body, fn=_fn: fn(desk.Live(uid), body))
+
+
+# ------------------------------------------------------------------ Time Machine (app/replay.py)
+OK = '{"ok":true}'
+
+
+def _practice(what: str):
+    return lambda uid, body: replay.act(uid, what, body)
+
+
+if config.FEATURES["replay"]:
+    for _path, _fn in COMMAND_PATHS.items():      # the same commands, on the practice desk
+        if _path != "/import":
+            _post("/api/replay" + _path, shared.POOL, lambda uid, body, fn=_fn: replay.command(uid, fn, body))
+    for _what in ("advance", "rewind", "show", "next-day", "look"):
+        _post("/api/replay/" + _what, shared.POOL, _practice(_what))
+    _post("/api/replay/start", shared.POOL, replay.start)
+    _post("/api/replay/finish", shared.POOL, lambda uid, _body: replay.finish(uid))
+    _post("/api/replay/open", COMMANDS, lambda uid, body: replay.reopen(uid, portfolio._int(body.get("id"), "session")) or OK)
+    _post("/api/replay/delete", COMMANDS, lambda uid, body: replay.delete(uid, portfolio._int(body.get("id"), "session")) or OK)
+
+    @app.get("/api/replay/choices")
+    async def replay_choices(sym: str = Query(..., max_length=32), user: dict = Depends(require_user)):
+        return _json(db.dumps(await _in(shared.POOL, replay.choices, user["id"], sym)))
+
+
+# ------------------------------------------------------------------ verified track record (app/ledger.py)
+def _share(uid: int, body: dict) -> str:
+    """{on, name, detail}: make, change or remove the public page."""
+    if body.get("on") is False:
+        ledger.unshare(uid)
+    else:
+        ledger.share(uid, portfolio._text(body.get("name"), 40).strip() or "A Paper Desk trader", body.get("detail") is True)
+    return db.dumps(ledger.overview(uid))
+
+
+if config.FEATURES["proof"]:
+    @app.get("/api/proof")
+    def proof(user: dict = Depends(require_user)):
+        return _json(db.dumps(ledger.overview(user["id"])))
+
+    @app.post("/api/proof")
+    def proof_share(body: dict = Body(...), user: dict = Depends(account_user)):
+        if user["is_guest"]:
+            raise auth.AuthError("Save this demo as an account first: a demo is deleted once it is left.", 403)
+        return _json(_share(user["id"], body))
+
+    @app.get("/p/{token}", include_in_schema=False)
+    def proof_page(token: str):
+        page = ledger.public_page(token)
+        return HTMLResponse(page or "<!DOCTYPE html><title>Not found</title><p>This track record is not shared, or no longer.</p>", 200 if page else 404,
+                            headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"})
+
+    @app.get("/p/{token}/ledger.json", include_in_schema=False)
+    def proof_ledger(token: str):
+        text = ledger.public_entries(token)
+        return _json(text) if text else JSONResponse({"error": "This ledger is not shared."}, 404)

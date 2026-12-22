@@ -3,8 +3,10 @@
 
 let offset = 0;
 let synced = false;
+let past = null;         // the Time Machine's clock, while it is on
 
-export const serverNow = () => Date.now() + offset;
+export const serverNow = () => past ?? Date.now() + offset;
+export const setClock = t => { past = t; };
 export const clockSynced = () => synced;
 
 function noteServerTime(st, t0, t1) {
@@ -25,21 +27,25 @@ function friendly(data, status) {
   return `The request failed (HTTP ${status}).`;
 }
 
-export async function api(method, url, body, { keepalive = false } = {}) {
-  const opt = { method, headers: { Accept: 'application/json' }, credentials: 'same-origin', keepalive };
+export async function api(method, url, body, { keepalive = false, timeout = 25000 } = {}) {
+  const opt = { method, headers: { Accept: 'application/json' }, credentials: 'same-origin', keepalive, signal: AbortSignal.timeout(timeout) };
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   const t0 = Date.now();
   let r;
   try {
     r = await fetch(url, opt);
-  } catch {
+  } catch (e) {
+    if (e.name === 'TimeoutError') throw new ApiError('The server took too long to answer. Trying again shortly.', 0);
     throw new ApiError("Can't reach the Paper Desk server. Check that it is still running, then try again.", 0);
   }
   const t1 = Date.now();
   let data = null;
-  try { data = await r.json(); } catch { /* non-JSON body */ }
+  try { data = await r.json(); } catch (e) {
+    if (e.name === 'TimeoutError') throw new ApiError('The server took too long to answer. Trying again shortly.', 0);
+    /* otherwise: not JSON */
+  }
   if (data && typeof data.server_time === 'number') noteServerTime(data.server_time, t0, t1);
-  if (r.status === 401 && (url.startsWith('/api/portfolio') || url.startsWith('/api/auth/me'))) {
+  if (r.status === 401 && !/^\/api\/auth\/(login|reset)/.test(url)) {
     location.href = '/login';
     throw new ApiError('Your session has ended. Please sign in again.', 401);
   }

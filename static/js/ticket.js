@@ -3,12 +3,12 @@
 import { S, curDesk, getPref, setPref, emit } from './state.js';
 import { serverNow } from './api.js';
 import { fetchChain } from './market.js';
-import { getChain, expiryInfo, estFill, quote, priceInfo, lotOf, analyzePayoff, probProfit, atmIv, margin, RATE, YEAR_MS } from './pricing.js';
+import { getChain, expiryInfo, closedReason, estFill, quote, priceInfo, lotOf, analyzePayoff, probProfit, atmIv, margin, RATE, YEAR_MS } from './pricing.js';
 import { orderCheck, placeOptions, placePerp, legQty, nextId } from './trade.js';
 import { payoffChart } from './charts.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
 import { orderFee, costsOn } from './costs.js';
-import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown, clamp, expiryLong } from './util.js';
+import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown, clamp, motion, expiryLong } from './util.js';
 
 let mode = 'options';           // options | perp
 let orderType = 'MKT';
@@ -51,7 +51,7 @@ function presetRows() {
 
 // ------------------------------------------------------------------ structure
 export function renderTicket() {
-  const i = S.inst[S.und], dk = curDesk(), perp = !!(i && i.has_perp);
+  const i = S.inst[S.und], dk = curDesk(), perp = !!(i && i.has_perp && !S.replay);      // only options have a past to practise on
   if (!perp && mode === 'perp') mode = 'options';
   $('#ticket').innerHTML = `
     <div class="ticket-tabs" role="tablist" aria-label="Order ticket" id="tkTabs">
@@ -63,6 +63,7 @@ export function renderTicket() {
     <div class="ticket-body" id="tkOptions" role="tabpanel" aria-label="Options strategy">
       <section class="ticket-sec">
         <div class="sec-title"><h3>Strategy presets</h3>
+          ${S.features.finder ? `<button type="button" class="btn btn-secondary btn-sm" id="tkFind">${icon('bulb', 'ic-sm')}Find one for my view</button>` : ''}
           <button type="button" class="btn btn-quiet btn-sm" id="tkPresetToggle" aria-expanded="${showPresets}" aria-controls="tkPresets">${showPresets ? 'Hide' : 'Show'}</button></div>
         <div class="presets" id="tkPresets" ${showPresets ? '' : 'hidden'}>
           <div class="seg" role="group" aria-label="Show strategies">${[['all', 'All'], ['buy', 'Buying'], ['sell', 'Selling']].map(([v, l]) =>
@@ -81,6 +82,8 @@ export function renderTicket() {
           <div class="seg" role="radiogroup" aria-label="Order type">
             <button type="button" role="radio" data-ot="MKT" aria-checked="${orderType === 'MKT'}">Market</button>
             <button type="button" role="radio" data-ot="LMT" aria-checked="${orderType === 'LMT'}">Limit</button></div></div>
+        <div class="bracket" id="tkBracket"><label class="field">Stop-loss (optional)<input class="input num" id="tkSl" type="number" step="any" min="0" inputmode="decimal"></label>
+          <label class="field">Target (optional)<input class="input num" id="tkTp" type="number" step="any" min="0" inputmode="decimal"></label></div>
         <p class="assume" id="tkAssume">${icon('info', 'ic-sm')}<span></span></p>
         <dl class="metrics mt-s" id="tkMetrics"></dl>
         <p class="plain" id="tkPlain"></p>
@@ -102,6 +105,7 @@ export function renderTicket() {
     <div class="ticket-foot" id="tkFoot">
       <div class="funds-row"><span>Available <b id="tkAvail">—</b></span><span id="tkAfterWrap">After order <b id="tkAfter">—</b></span></div>
       <p class="form-msg err" id="tkMsg" role="alert"></p>
+      <button type="button" class="btn-link" id="tkReplay" hidden>Practise on a past session meanwhile</button>
       <div class="ticket-actions"><button type="button" class="btn btn-primary btn-lg" id="tkPlace" disabled>Place order</button></div>
     </div>`;
   bindTabs($('#tkTabs'), t => setMode(t));
@@ -123,7 +127,9 @@ function perpMarkup(i) {
         <label class="field">Leverage<select class="select" id="pfLev">${[2, 5, 10, 20, 25, 50].map(l => `<option value="${l}" ${String(l) === lev ? 'selected' : ''}>${l}×</option>`).join('')}</select>
           <span class="field-hint">Sets the margin estimate</span></label>
         <label class="field">Order type<select class="select" id="pfType"><option value="MKT">Market</option><option value="LMT">Limit</option></select></label>
-        <label class="field" id="pfLmtWrap" hidden>Limit price<input class="input num" id="pfLmt" type="number" step="0.01" inputmode="decimal"></label>
+        <label class="field" id="pfLmtWrap" hidden>Limit price<input class="input num" id="pfLmt" type="number" step="any" inputmode="decimal"></label>
+        <label class="field">Stop-loss (optional)<input class="input num" id="pfSl" type="number" step="any" min="0" inputmode="decimal"></label>
+        <label class="field">Target (optional)<input class="input num" id="pfTp" type="number" step="any" min="0" inputmode="decimal"></label>
       </div>
     </section>
     <section class="ticket-sec"><dl class="metrics" id="pfMetrics"></dl>
@@ -146,7 +152,7 @@ export function addLeg(K, c, s) {
   if (mode !== 'options') setMode('options');
   const ex = S.basket.find(l => l.K === K && l.c === c && l.exp === e.code);
   if (ex) ex.s = s;
-  else S.basket.push({ id: nextId(curDesk()), u: S.und, K, c, s, lots: 1, exp: e.code, expLabel: e.label, expTs: e.ts });
+  else S.basket.push({ id: nextId(), u: S.und, K, c, s, lots: 1, exp: e.code, expLabel: e.label, expTs: e.ts });
   basketChanged();
 }
 
@@ -155,13 +161,20 @@ export function loadPreset(id) {
   if (!ch || !e) { toast('The option chain is still loading.', { kind: 'info' }); return; }
   const ks = ch.rows.map(r => r.k), ai = Math.max(0, ks.indexOf(ch.atm_strike));
   S.basket = PRESET_LEGS[id].map(([off, c, s]) => ({
-    id: nextId(curDesk()), u: S.und, K: ks[Math.max(0, Math.min(ks.length - 1, ai + off))], c, s, lots: 1,
+    id: nextId(), u: S.und, K: ks[Math.max(0, Math.min(ks.length - 1, ai + off))], c, s, lots: 1,
     exp: e.code, expLabel: e.label, expTs: e.ts,
   }));
   basketChanged();
   if (window.matchMedia('(max-width: 860px)').matches) return;    // phones: the bar at the bottom already shows the legs
   const name = PRESETS.flatMap(([, l]) => l).find(([k]) => k === id)[1];
   toast(`${name} loaded for the ${shortDate(e.code)} expiry. Adjust strikes or lots, then place it.`, { kind: 'info' });
+}
+
+/** Take over a strategy found elsewhere. */
+export function loadLegs(legs) {
+  if (mode !== 'options') setMode('options');
+  S.basket = legs.map(l => ({ ...l, id: nextId() }));
+  basketChanged();
 }
 
 export function clearBasket() { S.basket = []; basketChanged(); }
@@ -248,7 +261,7 @@ export function renderLegs() {
         <button type="button" data-lots-inc="${l.id}" aria-label="One lot more">${icon('plus', 'ic-sm')}</button></div></div>
       <button type="button" class="icon-btn sm x" data-del="${l.id}" aria-label="Remove ${esc(contract(l))} leg">${icon('x')}</button>
       <div class="px"><span>${qty(Math.abs(legQty(l)), dk)} qty</span><span id="lp-${l.id}"></span>
-        ${orderType === 'LMT' ? `<label class="nowrap">Limit <input class="input num sm" type="number" step="0.05" min="0" data-limit="${l.id}" data-focus="lim-${l.id}" value="${l.limit ?? ''}" aria-label="Limit price for ${esc(contract(l))}"></label>` : ''}</div>
+        ${orderType === 'LMT' ? `<label class="nowrap">Limit <input class="input num sm" type="number" step="${dk === 'IN' ? 0.05 : 'any'}" min="0" data-limit="${l.id}" data-focus="lim-${l.id}" value="${l.limit ?? ''}" aria-label="Limit price for ${esc(contract(l))}"></label>` : ''}</div>
     </div>`).join('')
     : `<div class="legs-empty">Select <b>B</b> or <b>S</b> (or a bid/ask) in the chain, or pick a preset, to build an order.</div>`;
   updateTicket();
@@ -267,9 +280,11 @@ export function updateTicket() {
     $('#tkAfter').textContent = '—';
     place.disabled = true; place.className = 'btn btn-primary btn-lg'; place.textContent = 'Place order';
     msg.textContent = '';
+    offerReplay();
     renderTicketBar(null);
     return;
   }
+  offerReplay();
   // per-leg estimates
   for (const l of legs) {
     const f = estFill(l.u, l.K, l.c, l.exp, l.expTs, l.s), el = $('#lp-' + l.id);
@@ -286,6 +301,7 @@ export function updateTicket() {
   let block = null;
   if (expired) block = 'A leg is on an expiry that has closed. Remove it to continue.';
   else if (chk.missing) block = 'Waiting for prices…';
+  else if (orderType === 'MKT' && closedReason(S.und)) block = `${closedReason(S.und)} Switch to Limit to place an order that waits for the open.`;
   else if (orderType === 'MKT' && !chk.ok) block = `Not enough virtual funds: about ${money(chk.cost + chk.fees + chk.marginAdd, dk)} needed (premium, charges and margin), ${money(chk.available, dk)} available.`;
   else if (orderType === 'LMT' && legs.some(l => !(l.limit > 0))) block = 'Enter a limit price for each leg.';
   msg.textContent = block && block !== 'Waiting for prices…' ? block : '';
@@ -298,11 +314,15 @@ export function updateTicket() {
     : `${legs[0].s > 0 ? 'Buy' : 'Sell'} ${legs[0].lots} lot${legs[0].lots > 1 ? 's' : ''} · ${strike(legs[0].K)} ${cpLabel(legs[0].c)}${orderType === 'LMT' ? ' (limit)' : ''}`;
   $('#tkAssume span').textContent = orderType === 'MKT'
     ? `Market orders fill at the quoted ask (buy) or bid (sell). With no quote they fill at the mark${costsOn(dk) ? ' plus 0.5% assumed slippage' : ''}. Margin is a SPAN-like estimate.`
-    : `Each leg rests on the server as its own order and fills when the market reaches your price, even with the app closed${dk === 'IN' ? ' (NSE and BSE: in market hours)' : ''}. Legs can fill at different times.`;
+    : `Each leg rests on the server as its own order and fills when the market reaches your price, even with the app closed${dk === 'IN' ? ' (NSE and BSE: in market hours)' : ''}. Legs can fill at different times, and funds are not set aside: they are checked when each order fills.`;
+  $('#tkBracket').hidden = multi;
   renderMetrics(legs, chk, dk);
   renderPayoff(legs, chk, dk);
   renderTicketBar(chk);
 }
+
+/** While NSE and BSE are closed, point to the Time Machine. */
+function offerReplay() { $('#tkReplay').hidden = !S.features.replay || !!S.replay || !closedReason(S.und) || closedReason(S.und).startsWith('Waiting'); }
 
 function basketGreeks(legs) {
   let d = 0, t = 0, v = 0, ok = true;
@@ -355,9 +375,20 @@ function renderMetrics(legs, chk, dk) {
     <div><dt>Max profit</dt><dd class="pos">${maxP}</dd></div>
     <div><dt>Max loss</dt><dd class="neg">${maxL}${lossNote}</dd></div>
     <div class="wide"><dt>Breakeven${a && a.breakevens.length > 1 ? 's' : ''} at expiry</dt><dd>${!a ? '—' : a.breakevens.length ? a.breakevens.map(b => `${px(b, dk)} <small>(${pct((b / S.spot[u] - 1) * 100, 1)})</small>`).join(' · ') : 'None in range'}</dd></div>
+    ${a && a.move ? `<div class="wide"><dt title="Where ${esc(u)} is likely to be at expiry, about two times in three, going by its implied volatility">Expected range at expiry (68%)</dt><dd>${px(a.move[0], dk)} to ${px(a.move[1], dk)}</dd></div>` : ''}
+    ${ruleRow(a, legs, dk)}
     <div><dt title="Change in value per 1-point move in ${esc(u)}">Net Δ (units)</dt><dd>${g.ok ? num(g.d, dk, 2) : '—'}</dd></div>
     <div><dt title="Value change per calendar day (time decay)">Θ per day</dt><dd class="${tone(g.t)}">${g.ok ? money(g.t, dk, { sign: true, dp: 2 }) : '—'}</dd></div>
     <div class="wide"><dt title="Value change per 1 point of implied volatility">ν per vol point</dt><dd>${g.ok ? money(g.v, dk, { sign: true, dp: 2 }) : '—'}</dd></div>`;
+}
+
+/** How the order compares with the user's own limit per trade, and how many lots would fit. */
+function ruleRow(a, legs, dk) {
+  const max = (S.pf[dk].limits || {}).trade;
+  if (!max || !a) return '';
+  const loss = a.unlimitedLoss ? Infinity : Math.max(0, -a.maxLoss), n = Math.floor(max / loss * Math.min(...legs.map(l => l.lots)));
+  const say = loss <= max ? `Within your limit of ${money(max, dk)}` : loss === Infinity ? `Unlimited risk is over your limit of ${money(max, dk)}` : `Over your limit of ${money(max, dk)}${legs.length === 1 && n > 0 ? `; ${n} lot${n > 1 ? 's' : ''} would fit` : ''}`;
+  return `<div class="wide"><dt>Your risk rule</dt><dd class="${loss <= max ? 'pos' : 'neg'}">${say}</dd></div>`;
 }
 
 /** The payoff at expiry in one or two sentences. */
@@ -430,7 +461,7 @@ function renderTicketBar(chk) {
   const cost = chk && !chk.missing ? chk.cost : null;
   bar.innerHTML = `<span class="grow"><b>${legs.length} leg${legs.length > 1 ? 's' : ''}</b> · ${cost == null ? 'pricing…' : `${money(Math.abs(cost), dk)} ${cost > 0 ? 'debit' : 'credit'}`}</span>
     <button type="button" class="btn btn-primary" id="tbGo">Review order${icon('arrow-right', 'ic-sm')}</button>`;
-  $('#tbGo').addEventListener('click', () => { $('#ticket').scrollIntoView({ behavior: 'smooth', block: 'start' }); $('#tkPlace').focus({ preventScroll: true }); });
+  $('#tbGo').addEventListener('click', () => { $('#ticket').scrollIntoView({ behavior: motion(), block: 'start' }); $('#tkPlace').focus({ preventScroll: true }); });
 }
 
 // ------------------------------------------------------------------ perpetual ticket
@@ -486,7 +517,8 @@ export function initTicket() {
     if (t.id === 'tkPresetToggle') {
       showPresets = !showPresets; setPref('presets', showPresets ? '1' : '0');
       $('#tkPresets').hidden = !showPresets; t.setAttribute('aria-expanded', String(showPresets)); t.textContent = showPresets ? 'Hide' : 'Show';
-    } else if (d.pside) {
+    } else if (t.id === 'tkFind') import('./finder.js').then(m => m.open());
+    else if (d.pside) {
       presetSide = d.pside; setPref('presetSide', presetSide);
       root.querySelectorAll('[data-pside]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.pside === presetSide)));
       $('#tkPresetRows').innerHTML = presetRows();
@@ -507,7 +539,8 @@ export function initTicket() {
       perpSide = +d.side;
       root.querySelectorAll('#pfSide [data-side]').forEach(b => { const on = +b.dataset.side === perpSide; b.setAttribute('aria-checked', String(on)); b.setAttribute('aria-pressed', String(on)); });
       updatePerp();
-    } else if (t.id === 'tkPlace') submit(t);
+    } else if (t.id === 'tkReplay') import('./replay.js').then(m => m.open());
+    else if (t.id === 'tkPlace') submit(t);
   });
   root.addEventListener('change', e => {
     const el = e.target, d = el.dataset;
@@ -535,14 +568,16 @@ async function submit(btn) {
   try {
     if (mode === 'perp') {
       const { n, lev, type, limit } = perpInputs();
-      const r = placePerp({ u: S.und, side: perpSide, contracts: n, lev, type, limit });
+      const r = await placePerp({ u: S.und, side: perpSide, contracts: n, lev, type, limit, sl: parseFloat($('#pfSl').value) || null, tp: parseFloat($('#pfTp').value) || null });
+      if (r.ok) { $('#pfSl').value = ''; $('#pfTp').value = ''; }
       toast(r.message, { kind: r.ok ? 'success' : 'warn' });
       return;
     }
     const legs = S.basket.slice(), type = orderType, pop = lastAnalysis ? popOf(legs, lastAnalysis, curDesk()) : null;
     if (legs.length > 1 && !(await reviewOrder(legs))) return;
-    const r = placeOptions(legs, { type, pop });
-    if (r.ok) { S.basket = []; basketChanged(); }
+    const [sl, tp] = legs.length === 1 ? [$('#tkSl'), $('#tkTp')].map(x => parseFloat(x && x.value) || null) : [null, null];
+    const r = await placeOptions(legs.length === 1 ? [{ ...legs[0], sl, tp }] : legs, { type, pop });
+    if (r.ok) { S.basket = []; for (const id of ['#tkSl', '#tkTp']) if ($(id)) $(id).value = ''; basketChanged(); }
     toast(r.message, { kind: r.ok ? 'success' : 'warn' });
   } finally {
     submitting = false;

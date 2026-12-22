@@ -3,9 +3,8 @@
 import { S, getPref, setPref, curDesk } from './state.js';
 import { serverNow } from './api.js';
 import { getChain, expiryInfo } from './pricing.js';
-import { initOi, renderOi } from './oi.js';
-import { feedStatus, POLL_ACTIVE_MS } from './market.js';
-import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, timeIn, DESKS, cpLabel } from './util.js';
+import { feedStatus, warm, POLL_ACTIVE_MS } from './market.js';
+import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, timeIn, DESKS, cpLabel, motion } from './util.js';
 
 let nSide = +getPref('nside', 10);
 let greeks = getPref('greeks', '0') === '1';
@@ -33,6 +32,12 @@ const QUOTE_COLS = ['oi', 'vol', 'chg', 'iv', 'bid', 'ask', 'mark'];
 const narrow = window.matchMedia('(max-width: 860px)');
 const GREEK_COLS = ['delta', 'gamma', 'theta', 'vega', 'iv', 'mark'];
 
+let oi = null;      // the open interest view: loaded the first time it is shown
+function drawOi(ch) {
+  if (oi) { oi.renderOi(ch, ch ? visible(ch) : []); return; }
+  import('./oi.js').then(m => { if (!oi) { oi = m; m.initOi(); } if (showOi) renderChain(); });
+}
+
 export function initChain(h) {
   handlers = { ...handlers, ...h };
   const sel = $('#strikeCount');
@@ -53,7 +58,6 @@ export function initChain(h) {
   $('#colQuotes').addEventListener('click', () => setCols(false, false));
   $('#colGreeks').addEventListener('click', () => setCols(true, false));
   $('#colOi').addEventListener('click', () => setCols(greeks, true));
-  initOi();
   setCols(greeks, showOi);
   let resized;
   window.addEventListener('resize', () => { clearTimeout(resized); resized = setTimeout(() => { if (showOi) renderChain(); }, 150); });
@@ -71,6 +75,10 @@ export function initChain(h) {
       if (list[i + 1]) handlers.expiry(list[i + 1].code);
     }
   });
+  // the next expiry is on its way before it is chosen
+  for (const ev of ['pointerover', 'pointerdown', 'focusin']) {
+    $('#expiryBar').addEventListener(ev, e => { const chip = e.target.closest('[data-exp]'); if (chip) warm(S.und, chip.dataset.exp); }, { passive: true });
+  }
   $('#expiryBar').addEventListener('keydown', e => {
     if (!e.target.matches('[role="tab"]')) return;
     const tabs = Array.from($('#expiryBar').querySelectorAll('[role="tab"]')), i = tabs.indexOf(e.target);
@@ -93,9 +101,12 @@ export function initChain(h) {
 const liveExpiries = () => (S.expiries[S.und] || []).filter(e => e.ts > serverNow());
 
 // ------------------------------------------------------------------ expiry bar
+let barKey = '', shownExp = '';
 export function renderExpiryBar() {
   const list = liveExpiries(), dk = curDesk(), year = new Date(serverNow()).getUTCFullYear();
-  const bar = $('#expiryBar');
+  const bar = $('#expiryBar'), key = [S.und, S.active[S.und], year, ...list.map(e => e.code + e.kind + (e.shifted_from || ''))].join('|');
+  if (key === barKey && list.length) { updateCountdown(); return; }      // same dates: leave scroll and focus alone
+  barKey = key;
   const focused = document.activeElement && bar.contains(document.activeElement) ? document.activeElement.dataset.exp : null;
   if (!list.length) {
     bar.innerHTML = `<div class="exp-strip"><span class="skel exp-skel"></span></div>`;
@@ -123,7 +134,8 @@ export function renderExpiryBar() {
   updateCountdown();
   if (focused) { const el = bar.querySelector(`[data-exp="${focused}"]`); if (el) el.focus({ preventScroll: true }); }
   const act = bar.querySelector('[aria-selected="true"]');
-  if (act) act.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (act && shownExp !== S.und + S.active[S.und]) act.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  shownExp = S.und + S.active[S.und];
 }
 
 export function updateCountdown() {
@@ -171,8 +183,9 @@ function columns(ch) {
   const has = k => ch.rows.some(r => C[k].get(r.C) != null || C[k].get(r.P) != null);
   const call = (greeks ? GREEK_COLS : QUOTE_COLS).filter(k => has(k) && !(narrow.matches && C[k].opt));
   const put = greeks ? [...call].reverse() : ['mark', 'bid', 'ask', 'iv', 'chg', 'vol', 'oi'].filter(k => call.includes(k));
-  const mixed = f => ch.rows.some(r => r.C.src && r.C.src[f] === 'exchange') && ch.rows.some(r => r.C.src && r.C.src[f] === 'model');
-  return { call, put, mixed: { mark: ch.feed !== 'model' && ch.rows.some(r => r.C.src && r.C.src.mark === 'model'), iv: mixed('iv'), greeks: mixed('greeks') } };
+  const has2 = (f, v) => ch.rows.some(r => [r.C, r.P].some(q => q.src && q.src[f] === v));
+  const mixed = f => has2(f, 'exchange') && has2(f, 'model');
+  return { call, put, mixed: { mark: ch.feed !== 'model' && has2('mark', 'model'), iv: mixed('iv'), greeks: mixed('greeks') } };
 }
 const spotIndex = (rows, S0) => { let i = 0; while (i < rows.length && rows[i].k < S0) i++; return i; };
 
@@ -182,7 +195,7 @@ export function renderChain() {
   $('#chainSub').textContent = S.inst[u] ? `${u} · lot ${lot}` : '';
   if (showOi && (ch || !S.chainErr[u])) {
     $('#chainWrap').hidden = true; $('#oiView').hidden = false;
-    renderOi(ch, ch ? visible(ch) : []);
+    drawOi(ch);
     return;
   }
   $('#chainWrap').hidden = false;                // also in the OI view when the chain failed: it holds the retry
@@ -200,7 +213,7 @@ export function renderChain() {
     return;
   }
   const rows = visible(ch), cols = columns(ch), si = spotIndex(rows, ch.spot);
-  const key = [u, ch.expiry, rows.map(r => r.k).join(','), cols.call.join(','), greeks, si].join('|');
+  const key = [u, ch.expiry, rows.map(r => r.k).join(','), cols.call.join(','), greeks, si, ch.atm_strike].join('|');
   if (key === built.key) { updateChain(); return; }
   const refs = new Map();
   const head = k => `<th scope="col" class="${C[k].opt ? 'opt-col' : ''}" title="${esc(C[k].t)}">${C[k].h}</th>`;
@@ -243,9 +256,15 @@ export function updateChain() {
   const u = S.und, ch = getChain(u, S.active[u]);
   if (showOi || !ch || !built.cols) return renderChain();
   const rows = visible(ch), si = spotIndex(rows, ch.spot);
-  const key = [u, ch.expiry, rows.map(r => r.k).join(','), built.cols.call.join(','), greeks, si].join('|');
+  const key = [u, ch.expiry, rows.map(r => r.k).join(','), built.cols.call.join(','), greeks, si, ch.atm_strike].join('|');
   if (key !== built.key) return renderChain();
-  const dk = curDesk(), mixed = built.cols.mixed;
+  const dk = curDesk(), mixed = columns(ch).mixed, spot = `Spot ${px(ch.spot, dk)}`, line = $('#chain .spot-line span');
+  built.cols.mixed = mixed;
+  if (line && line.textContent !== spot) {
+    line.textContent = spot;
+    const cap = $('#chain caption');
+    if (cap) cap.textContent = cap.textContent.replace(/Spot [\d.,]+\d/, spot);
+  }
   for (const r of rows) {
     const ref = built.refs.get(r.k);
     if (!ref) continue;
@@ -295,7 +314,7 @@ export function centerAtm(smooth) {
   const wrap = $('#chainWrap'), row = wrap.querySelector('tr.atm');
   if (!row) return;
   const top = row.offsetTop - wrap.clientHeight / 2 + row.offsetHeight / 2;
-  wrap.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
+  wrap.scrollTo({ top: Math.max(0, top), behavior: smooth ? motion() : 'auto' });
   // centre the strike column horizontally. The column is sticky, so its offsetLeft reports the
   // pinned position; measure its natural position from the widths of the cells before it.
   const k = row.querySelector('th.k');

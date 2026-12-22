@@ -7,7 +7,10 @@ const TOAST_ICON = { info: 'info', success: 'check', warn: 'alert', error: 'aler
 export function toast(text, { kind = 'info', action = null, timeout } = {}) {
   const box = $('#toasts');
   if (!box) return;
+  for (const old of [...box.children]) if (old.dataset.text === text) old.remove();      // repeated: show it once
   const el = document.createElement('div');
+  el.dataset.text = text;
+  if (kind === 'error') el.setAttribute('role', 'alert');
   el.className = `toast toast-${kind}`;
   el.innerHTML = `${icon(TOAST_ICON[kind] || 'info')}<span class="toast-text"></span>` +
     (action ? '<button type="button" class="act"></button>' : '') +
@@ -22,7 +25,11 @@ export function toast(text, { kind = 'info', action = null, timeout } = {}) {
   el.querySelector('.toast-x').addEventListener('click', remove);
   box.appendChild(el);
   while (box.children.length > 4) box.firstElementChild.remove();
-  setTimeout(remove, timeout ?? (kind === 'warn' || kind === 'error' ? 9000 : 4500));
+  let timer;
+  const start = ms => { clearTimeout(timer); timer = setTimeout(remove, ms); };
+  for (const ev of ['pointerenter', 'focusin']) el.addEventListener(ev, () => clearTimeout(timer));      // being read
+  for (const ev of ['pointerleave', 'focusout']) el.addEventListener(ev, () => start(3000));
+  start(timeout ?? (kind === 'warn' || kind === 'error' ? 9000 : 4500));
 }
 
 // ------------------------------------------------------------------ dialogs
@@ -53,32 +60,37 @@ export function dialog({ title, body, confirm = 'Confirm', cancel = 'Cancel', to
     const err = dlg.querySelector('.dialog-err');
     let result = false;
     // close/cancel are plain buttons so that Enter in a field submits the primary action
-    dlg.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => dlg.close('cancel')));
+    dlg.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => { dlg.close('cancel'); finish(); }));
     form.addEventListener('submit', async e => {
       const v = e.submitter ? e.submitter.value : 'ok';
       if (v !== 'ok') return;                  // cancel/close: let the dialog close
-      if (!onSubmit) { result = true; return; }
       e.preventDefault();
+      if (!onSubmit) { result = true; dlg.close('ok'); finish(); return; }
       err.textContent = '';
       okBtn.disabled = true; okBtn.setAttribute('aria-busy', 'true');
       try {
         await onSubmit(new FormData(form), dlg);
         result = true;
         dlg.close('ok');
+        finish();
       } catch (ex) {
         err.textContent = ex.message || String(ex);
       } finally {
         okBtn.disabled = false; okBtn.removeAttribute('aria-busy');
       }
     });
-    dlg.addEventListener('close', () => {
-      if (dlg.returnValue === 'ok' && !onSubmit) result = true;
+    let done = false;
+    /** Called as soon as the dialog closes; the browser's own close event covers Escape. */
+    function finish() {
+      if (done) return;
+      done = true;
       dlg.remove();
       // return focus to whatever opened the dialog; if that is now hidden (e.g. a closed menu), use returnFocus
       const back = opener && opener.isConnected && opener.offsetParent !== null ? opener : returnFocus;
       if (back) back.focus();
       resolve(result);
-    });
+    }
+    dlg.addEventListener('close', finish);
     dlg.showModal();
     if (onOpen) onOpen(dlg);
     const target = focus === 'cancel' ? dlg.querySelector('[data-cancel]')
@@ -176,11 +188,19 @@ export function setTabState(list, active) {
 let soundOn = getPref('sound', 'true') !== 'false';
 let audio = null;
 export const soundEnabled = () => soundOn;
+/** Browsers keep audio silent until the page is touched once: unlock it then, so later alerts are heard. */
+export function unlockAudio() {
+  const go = () => {
+    try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch { /* audio unavailable */ }
+  };
+  for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, go, { once: true, capture: true });
+}
 export function setSound(on) { soundOn = on; setPref('sound', on); }
 function tones(freqs, type = 'sine', dur = 0.14) {
   if (!soundOn) return;
   try {
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
     freqs.forEach((f, i) => {
       const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.09;
       o.type = type; o.frequency.setValueAtTime(f, t);

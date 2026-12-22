@@ -7,7 +7,7 @@ export const POLL_ACTIVE_MS = 4000;
 export const POLL_AUX_MS = 9000;
 const STALE_AFTER_MS = 25000;   // our own polls failing this long => show data as stale
 
-function store(d) {
+export function store(d) {
   const u = d.sym;
   S.spot[u] = d.spot;
   S.prev[u] = d.prev_close;
@@ -18,22 +18,34 @@ function store(d) {
   S.chains[chainKey(u, d.expiry)] = d;
 }
 
-/** Strikes held, on order or being built: always asked for, however far they are from spot. */
-function strikesHeld(u, exp) {
+/** Strikes held, on order or being built that lie outside the window around spot: always asked for, however
+ *  far away. Those well inside it come anyway; leaving them out lets the server send everybody the same answer. */
+export function strikesHeld(u, exp, nSide) {
   const out = new Set(), add = x => { if (x.u === u && x.c !== 'F' && (!exp || x.exp === exp)) out.add(x.K); };
   for (const s of Object.values(S.pf)) if (s) { s.pos.forEach(add); s.pendingOrders.forEach(add); }
   S.basket.forEach(add);
+  const ch = getChain(u, exp || S.active[u]), at = ch ? ch.rows.findIndex(r => r.k === ch.atm_strike) : -1;
+  if (at >= 0) for (const r of ch.rows.slice(Math.max(0, at - nSide + 3), at + nSide - 2)) out.delete(r.k);
   return [...out].slice(0, 60);
 }
 
+/** Thrown for an answer that arrived after the Time Machine was entered or left. */
+class Moved extends Error {}
+let source = null;
+/** Take chains from somewhere else than the live market; null: from there again. */
+export const useSource = f => { source = f; };
+
 export async function fetchChain(u, exp, nSide = 20) {
+  if (source) return source(u, exp);
+  const era = S.era;
   const qs = new URLSearchParams({ sym: u, strikes: String(nSide) });
   if (exp) qs.set('expiry', exp);
-  const held = strikesHeld(u, exp);
+  const held = strikesHeld(u, exp, nSide);
   if (held.length) qs.set('ks', held.join(','));
   const cur = exp && S.chains[chainKey(u, exp)];
   if (cur && cur.v) qs.set('have', cur.v);
   const d = await api('GET', '/api/chain?' + qs);
+  if (era !== S.era) throw new Moved();
   if (d.same && cur) {              // nothing has moved since: keep what we have
     cur.server_time = d.server_time;
     cur.fresh = false;
@@ -43,15 +55,19 @@ export async function fetchChain(u, exp, nSide = 20) {
   return d;
 }
 
-let early = null;
-/** Ask for the first chain while the account is still loading, so it is there when the page is drawn. */
-export function prefetch(u) {
-  early = { u, p: fetchChain(u) };
-  early.p.catch(() => {});
+const early = new Map();      // `${sym}|${expiry asked for}` -> request nobody is waiting for yet
+/** Ask for a chain that is about to be needed: the first one while the account is still loading, or one the
+ *  user is pointing at. When it is opened it is there, or at least on its way. */
+export function warm(u, exp) {
+  const key = chainKey(u, exp || ''), have = getChain(u, exp || S.active[u]);
+  if (early.has(key) || (have && serverNow() - have.server_time < 15000)) return;
+  const p = fetchChain(u, exp);
+  early.set(key, p);
+  p.then(d => { if (!exp && !S.active[u]) S.active[u] = d.expiry; }, () => {}).finally(() => early.delete(key));
 }
 
 /** Prices rest while nobody is looking: stops, orders and alerts are watched by the server. */
-export const pollingPaused = () => document.hidden;
+export const pollingPaused = () => document.hidden || !!S.replay;
 
 let seq = 0, activeKey = null;
 /** Poll the selected instrument's selected expiry. A slow reply is waited for, not asked for twice. */
@@ -61,9 +77,7 @@ export async function pollActive() {
   const mine = ++seq;
   activeKey = want;
   try {
-    const first = early && early.u === u && !requested ? early.p : null;
-    early = null;
-    const d = await (first || fetchChain(u, requested, 20));
+    const d = await (early.get(want) || fetchChain(u, requested));
     if (mine !== seq || u !== S.und) return;
     const recovered = !!S.chainErr[u];
     S.chainErr[u] = null;
@@ -74,7 +88,7 @@ export async function pollActive() {
     S.active[u] = d.expiry;
     emit(d.fresh || recovered ? 'chain' : 'chain-same', d);
   } catch (e) {
-    if (u !== S.und) return;
+    if (u !== S.und || e instanceof Moved) return;
     S.chainErr[u] = { msg: e.message, at: serverNow() };
     emit('chain-error', { u, error: e });
   } finally {
@@ -90,7 +104,7 @@ export async function pollAux() {
   try { await fetchAux(); } finally { auxBusy = false; }
 }
 async function fetchAux() {
-  const want = new Map(), perps = new Set(), now = serverNow();
+  const want = new Map(), perps = new Set(), now = serverNow(), era = S.era;
   const add = (u, exp) => {
     if (!u || !exp || (u === S.und && exp === S.active[u])) return;
     want.set(chainKey(u, exp), [u, exp]);
@@ -108,11 +122,12 @@ async function fetchAux() {
   await Promise.all([
     ...[...want.values()].map(([u, exp]) => fetchChain(u, exp, 40).catch(() => null)),
     ...[...perps].map(u => api('GET', '/api/quote?sym=' + encodeURIComponent(u)).then(q => {
+      if (era !== S.era) return;
       S.spot[u] = q.spot; S.spotTime[u] = q.spot_time;
       if (q.perp != null) { S.perp[u] = q.perp; S.perpVenue[u] = q.perp_venue; }
     }).catch(() => null)),
   ]);
-  emit('aux');
+  if (era === S.era) emit('aux');
 }
 
 export async function loadHealth() {
@@ -120,18 +135,20 @@ export async function loadHealth() {
   return S.health;
 }
 
-const LABEL = { live: 'Live', model: 'Model', stale: 'Stale', closed: 'Closed', loading: 'Loading', error: 'No data' };
+const LABEL = { live: 'Live', model: 'Model', stale: 'Stale', closed: 'Closed', loading: 'Loading', error: 'No data', replay: 'Practice' };
 /**
  * Feed state for an instrument:
  *  live   - exchange data, fetched within the polling cycle, market open (or 24/7)
  *  closed - exchange data from the last session; the market is closed
  *  model  - Black-Scholes chain anchored to a live spot
  *  stale  - the server is serving cached data, or our polls have been failing
+ *  replay - the Time Machine: prices of a past session
  */
 export function feedStatus(u = S.und) {
   const ch = getChain(u, S.active[u]);
   const err = S.chainErr[u];
   if (!ch) return { state: err ? 'error' : 'loading', label: LABEL[err ? 'error' : 'loading'], ch: null, err };
+  if (S.replay && !ch.stale) return { state: 'replay', label: LABEL.replay, ch, err, pollAge: 0, dataAge: serverNow() - ch.data_time };
   const pollAge = serverNow() - (S.lastOk[u] || 0);
   let state = ch.feed || (ch.stale ? 'stale' : ch.live ? 'live' : 'model');
   if (err || pollAge > STALE_AFTER_MS) state = 'stale';

@@ -2,15 +2,10 @@
 Run:  py -m unittest discover -s tests -v
 """
 import datetime as dt
-import os
-import sys
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ["PAPERDESK_DB"] = str(Path(tempfile.mkdtemp()) / "test.db")
+from tests.support import stored  # first: sets up the test database
 
 from app import bs, db, expiry, market, portfolio  # noqa: E402
 from app.instruments import BY_SYM, NIFTY50, resolve  # noqa: E402
@@ -153,18 +148,25 @@ class Settlement(unittest.TestCase):
         self.assertEqual(len(portfolio.validate("IN", dict(self._state([]), equity=many))["equity"]),
                          portfolio.MAX_EQUITY)
 
-    def test_stale_save_is_refused(self):
-        """A save based on an old revision must not overwrite newer data."""
+    def test_no_update_is_lost(self):
+        """Another process storing the desk between our read and our write: both changes survive."""
         from app import auth
         uid = auth.create_guest()["id"]
-        first, _ = portfolio.save(uid, "IN", self._state([]))
-        newer = dict(first, cash=first["cash"] - 100)
-        second, _ = portfolio.save(uid, "IN", newer)
-        self.assertEqual(second["rev"], first["rev"] + 1)
-        with self.assertRaises(portfolio.Conflict) as cm:
-            portfolio.save(uid, "IN", dict(first, cash=1.0))       # still on the old revision
-        self.assertEqual(cm.exception.state["cash"], newer["cash"])
-        self.assertEqual(db.get_portfolio(uid, "IN")["cash"], newer["cash"])
+        first = portfolio.current(uid, "IN")
+        ran = []
+
+        def change(st):
+            if not ran:      # the other process gets in first
+                other = portfolio._open(uid, "IN")
+                was, other["rev"], other["start"] = other["rev"], other["rev"] + 1, 5.0
+                self.assertTrue(portfolio._store(uid, "IN", other, was))
+            ran.append(1)
+            st["cash"] -= 100
+            return [{"kind": "test"}]
+        st, events = portfolio.update(uid, "IN", change)
+        self.assertEqual((len(ran), len(events), st["cash"], st["start"], st["rev"]), (2, 1, first["cash"] - 100, 5.0, first["rev"] + 2))
+        self.assertFalse(portfolio._store(uid, "IN", {**first, "cash": 1.0}, first["rev"]))      # based on an old revision
+        self.assertEqual(stored(uid, "IN")["cash"], first["cash"] - 100)
 
     def test_validate_rejects_wrong_desk(self):
         with self.assertRaises(portfolio.StateError):

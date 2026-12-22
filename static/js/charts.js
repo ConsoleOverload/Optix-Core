@@ -18,8 +18,8 @@ function timeTicks(min, max, n = 5) {
   for (let i = 0; i <= n; i++) out.push(min + (max - min) * i / n);
   return out;
 }
-function timeFmt(span) {
-  if (span < 2 * 864e5) return t => dfmt(t, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function timeFmt(span, tz) {
+  if (span < 2 * 864e5) return t => dfmt(t, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, tz);
   if (span < 300 * 864e5) return t => dfmt(t, { day: '2-digit', month: 'short' });
   return t => dfmt(t, { month: 'short', year: '2-digit' });
 }
@@ -32,7 +32,7 @@ function measure(el, fallback = 640) {
 /**
  * Line / area chart.
  * opts: { series: [{ name, points: [{x, y}], color, area, dash, step }], xType: 'time' | 'num',
- *         yFmt, xFmt, height, zero, ariaLabel, readout (element), vmarkers: [{x, label, color}] }
+ *         yFmt, xFmt, height, zero, ariaLabel, readout (element), vmarkers: [{x, label, color}], tz, xMax }
  */
 export function lineChart(el, opts) {
   const { series, xType = 'time', yFmt = v => String(v), height = 220, zero = true, ariaLabel = 'Chart', readout } = opts;
@@ -40,6 +40,7 @@ export function lineChart(el, opts) {
   if (!pts.length) { el.innerHTML = ''; return; }
   const W = measure(el), H = height, padL = 64, padR = 14, padT = 12, padB = 26;
   let xMin = Math.min(...pts.map(p => p.x)), xMax = Math.max(...pts.map(p => p.x));
+  if (opts.xMax) xMax = Math.max(xMax, opts.xMax);
   if (xMin === xMax) { xMin -= 1; xMax += 1; }
   let yMin = Math.min(...pts.map(p => p.y)), yMax = Math.max(...pts.map(p => p.y));
   if (zero) { yMin = Math.min(yMin, 0); yMax = Math.max(yMax, 0); }
@@ -48,7 +49,7 @@ export function lineChart(el, opts) {
   const yt = niceTicks(yMin, yMax, 4);
   const X = x => padL + (W - padL - padR) * (x - xMin) / (xMax - xMin);
   const Y = y => padT + (H - padT - padB) * (yt.hi - y) / (yt.hi - yt.lo);
-  const xf = opts.xFmt || (xType === 'time' ? timeFmt(xMax - xMin) : v => String(Math.round(v)));
+  const xf = opts.xFmt || (xType === 'time' ? timeFmt(xMax - xMin, opts.tz) : v => String(Math.round(v)));
   const xticks = xType === 'time' ? timeTicks(xMin, xMax, W < 480 ? 3 : 5) : niceTicks(xMin, xMax, W < 480 ? 3 : 5).ticks.filter(v => v >= xMin && v <= xMax);
 
   let g = '';
@@ -83,7 +84,7 @@ export function lineChart(el, opts) {
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(ariaLabel)}">${g}
     <g class="hover" visibility="hidden"><line y1="${padT}" y2="${H - padB}" stroke="var(--ink-2)" stroke-width="1" stroke-dasharray="2 3"/>
     ${series.map(s => `<circle r="3.5" fill="${s.color}" stroke="var(--surface)" stroke-width="1.5"/>`).join('')}</g></svg>`;
-  attachHover(el, { series, X, Y, xMin, xMax, padL, padR, W, xf, yFmt, readout, xType });
+  attachHover(el, { series, X, Y, xMin, xMax, padL, padR, W, xf, yFmt, readout, xType, tz: opts.tz });
 }
 
 function attachHover(el, c) {
@@ -107,7 +108,7 @@ function attachHover(el, c) {
       dot.setAttribute('cx', c.X(p.x)); dot.setAttribute('cy', c.Y(p.y));
       parts.push(`${s.name}: ${c.yFmt(p.y)}`);
     });
-    if (c.readout) c.readout.textContent = `${c.xType === 'time' ? dfmt(x, { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : c.xf(x)} · ${parts.join(' · ')}`;
+    if (c.readout) c.readout.textContent = `${c.xType === 'time' ? dfmt(x, { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, c.tz) : c.xf(x)} · ${parts.join(' · ')}`;
   };
   const hide = () => { hov.setAttribute('visibility', 'hidden'); };
   svg.addEventListener('pointermove', e => {
@@ -195,6 +196,10 @@ export function payoffChart(el, a, { spot, fmtX, fmtY, readout, height = 190, ar
   for (const v of t.ticks) {
     g += `<line x1="${padL}" x2="${W - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="${v === 0 ? 'var(--line-2)' : 'var(--hair)'}"/>` +
       `<text x="${padL - 6}" y="${Y(v) + 4}" font-size="10" text-anchor="end" fill="var(--muted)">${esc(fmtY(v))}</text>`;
+  }
+  if (a.move) {
+    const x1 = X(Math.max(a.lo, a.move[0])), x2 = X(Math.min(a.hi, a.move[1]));
+    g += `<rect x="${x1}" y="${padT}" width="${Math.max(0, x2 - x1)}" height="${H - padT - padB}" fill="var(--c3)" opacity=".10"><title>Expected range at expiry (68%)</title></rect>`;
   }
   g += `<path d="${area}" fill="var(--pos)" opacity=".16" clip-path="url(#${id}a)"/><path d="${area}" fill="var(--neg)" opacity=".16" clip-path="url(#${id}b)"/>`;
   g += `<path d="${path(yt)}" fill="none" stroke="var(--c3)" stroke-width="1.5" stroke-dasharray="5 4"/>`;

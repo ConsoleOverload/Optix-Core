@@ -3,6 +3,7 @@
 import { S, deskOf, getPref } from './state.js';
 import { serverNow } from './api.js';
 import { costsOn, slippage } from './costs.js';
+import { expiryLong } from './util.js';
 
 export const YEAR_MS = 365 * 864e5;
 export const RATE = { IN: 0.065, GL: 0 };   // same risk-free rates the server's model uses
@@ -56,7 +57,7 @@ export function priceInfo(u, K, c, exp, expTs) {
   if (q && q.mark != null) return { v: q.mark, src: (q.src && q.src.mark) || 'model', q };
   if (!Sx || !ts) return null;
   const iv = q && q.iv ? q.iv / 100 : atmIv(u, exp);
-  return { v: bs(Sx, K, c, (ts - serverNow()) / YEAR_MS, iv, RATE[deskOf(u)]).price, src: 'model' };
+  return { v: toTick(bs(Sx, K, c, (ts - serverNow()) / YEAR_MS, iv, RATE[deskOf(u)]).price, deskOf(u)), src: 'model' };
 }
 export const price = (u, K, c, exp, expTs) => { const i = priceInfo(u, K, c, exp, expTs); return i ? i.v : null; };
 export const markOf = p => price(p.u, p.K, p.c, p.exp, p.expTs) ?? p.e;
@@ -82,17 +83,36 @@ export function estFill(u, K, c, exp, expTs, side) {
   const info = priceInfo(u, K, c, exp, expTs);
   if (!info) return null;
   const slip = c !== 'F' && costsOn(deskOf(u)) ? 1 + side * slippage() : 1;
-  return { px: info.v * slip, basis: info.src === 'model' ? 'model' : 'mark' };
+  return { px: slip === 1 ? info.v : toTick(info.v * slip, deskOf(u)), basis: info.src === 'model' ? 'model' : 'mark' };
+}
+
+/** A price on the tick grid the server uses (never below one tick). */
+export function toTick(v, dk) {
+  const t = dk === 'IN' ? 0.05 : v >= 10 ? 0.01 : 0.0001;
+  return Math.max(t, +(Math.round(v / t) * t).toFixed(6));
+}
+
+/** Why a market order or exit cannot be done now, or null. NSE and BSE trade in market hours only;
+ *  crypto and gold trade around the clock. */
+export function closedReason(u) {
+  if (S.replay) return S.replay.over && S.replay.desk === 'IN' ? 'This session is over.' : null;
+  if (deskOf(u) !== 'IN') return null;
+  const ch = anyChain(u) || Object.values(S.chains).find(c => c.desk === 'IN');
+  if (!ch || !ch.session) return 'Waiting for the market status.';
+  const { state, next_ts: next } = ch.session;
+  if (state !== 'open') return `NSE and BSE trade from 09:15 to 15:30 IST. The market opens ${next ? expiryLong(next, 'IN') : 'on the next trading day'}.`;
+  if (serverNow() - (ch.data_time || 0) > 15 * 60e3) return 'NSE and BSE prices are not updating right now, so orders are on hold. The exchange may be on holiday.';
+  return null;
 }
 
 export const levOf = p => p.lev || +(getPref('lev', '5') || 5);
 
-/** Approximate margin: perps = notional / leverage; short options = SPAN-like, capped by the most the
+/** Approximate margin: perps = current value / leverage; short options = SPAN-like, capped by the most the
  *  position could have to pay out at expiry. Premiums are left out because they are already in cash:
  *  cash paid plus margin then equals the maximum loss of a defined-risk spread. */
 export function margin(list) {
   let m = 0;
-  for (const p of list) if (p.c === 'F') m += Math.abs(p.q) * p.e / levOf(p);
+  for (const p of list) if (p.c === 'F') m += Math.abs(p.q) * (S.perp[p.u] || p.e) / levOf(p);
   const unds = [...new Set(list.filter(p => p.c !== 'F').map(p => p.u))];
   for (const u of unds) {
     const ps = list.filter(p => p.u === u && p.c !== 'F');
@@ -181,7 +201,9 @@ export function analyzePayoff(legs, S0, dk, fees = 0) {
   const Th = Math.max((horizon - now) / YEAR_MS, 1 / 365);
   let w = Math.min(0.35, Math.max(0.04, 2 * ivAvg * Math.sqrt(Th)));
   for (const b of breakevens) w = Math.max(w, Math.min(0.6, Math.abs(b / S0 - 1) * 1.15));
-  return { atExp, today, pnlAt, now, horizon, maxProfit, maxLoss, lossAtZero, lossToZero, unlimitedProfit, unlimitedLoss, breakevens, lo: S0 * (1 - w), hi: S0 * (1 + w) };
+  const sd = opts.length ? ivAvg * Math.sqrt(Th) : 0;
+  const move = sd ? [S0 * Math.exp(-sd), S0 * Math.exp(sd)] : null;      // one standard deviation either way
+  return { move, atExp, today, pnlAt, now, horizon, maxProfit, maxLoss, lossAtZero, lossToZero, unlimitedProfit, unlimitedLoss, breakevens, lo: S0 * (1 - w), hi: S0 * (1 + w) };
 }
 
 /**

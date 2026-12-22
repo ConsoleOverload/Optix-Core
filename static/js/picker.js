@@ -1,6 +1,7 @@
 // Instrument picker: searchable combobox (ARIA 1.2 pattern) over the server's instrument list.
 import { S, getPref, setPref } from './state.js';
-import { $, esc, icon, GROUPS, KIND_LABEL } from './util.js';
+import { warm } from './market.js';
+import { $, esc, icon, debounce, GROUPS, KIND_LABEL } from './util.js';
 
 let onSelect = () => {};
 let hi = 0, flat = [];
@@ -64,6 +65,7 @@ export function setPickerLabel() {
 }
 
 function open() {
+  if (S.replay) return;      // a practice session has one instrument
   const panel = $('#pickerPanel'), input = $('#pickerInput');
   panel.hidden = false;
   $('#pickerBtn').setAttribute('aria-expanded', 'true');
@@ -127,7 +129,9 @@ function render() {
     : `<div class="picker-empty">No instrument matches “${esc($('#pickerInput').value)}”. Try a ticker such as HDFCBANK or a name such as “Tata”.</div>`;
   markActive();
 }
+const warmActive = debounce(() => { const i = flat[hi]; if (i && !$('#pickerPanel').hidden) warm(i.sym); }, 150);
 function markActive() {
+  warmActive();
   const list = $('#pickerList');
   list.querySelectorAll('[role="option"]').forEach(o => o.setAttribute('aria-selected', String(+o.dataset.idx === hi)));
   const el = list.querySelector(`#po-${hi}`);

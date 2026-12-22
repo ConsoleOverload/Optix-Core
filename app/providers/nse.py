@@ -2,7 +2,7 @@
 
 The browser cannot call NSE directly (CORS + Akamai cookie checks). We keep one cookie session:
 hit the option-chain HTML page first to receive cookies, then call the JSON API with a matching
-Referer. Requests are serialised and spaced, sessions are refreshed every few minutes, and a
+Referer. Requests are spaced out, sessions are refreshed every few minutes, and a
 circuit breaker stops hammering NSE when it blocks us (callers then fall back to the model).
 """
 import csv
@@ -15,8 +15,8 @@ from typing import Dict, List, Optional
 
 import requests
 
-from .. import config
-from ..net import CACHE, UA, UpstreamError, breaker, session
+from .. import config, net
+from ..net import CACHE, UA, UpstreamError, breaker
 
 HOME = "https://www.nseindia.com/option-chain"
 API = "https://www.nseindia.com/api/"
@@ -25,6 +25,8 @@ LOTS_CSV = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
 _br = breaker("nse", threshold=2, cooldown=120)
 _archive = breaker("nse-archive", threshold=2, cooldown=600)  # separate host: must not pause the chains
 _lock = threading.Lock()
+_slots = threading.BoundedSemaphore(3)      # requests in flight at once
+LANG = "en-US,en;q=0.9"
 _sess: Optional[requests.Session] = None
 _sess_at = 0.0
 _last_call = 0.0
@@ -36,12 +38,30 @@ def _new_session() -> requests.Session:
     s = requests.Session()
     s.headers.update({
         "User-Agent": UA,
-        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Language": LANG,
         "Accept": "text/html,application/json,*/*",
     })
-    r = s.get(HOME, timeout=10)
+    r = s.get(HOME, timeout=(4, 10))
     r.raise_for_status()
     return s
+
+
+def _turn(renew: bool = False):
+    """Wait for this request's turn (they are spaced out) and return the current cookies. The lock is
+    held only while waiting or renewing cookies, never while NSE prepares an answer."""
+    global _sess, _sess_at, _last_call
+    if not _lock.acquire(timeout=15):
+        raise UpstreamError("NSE is not answering right now")
+    try:
+        if _sess is None or time.time() - _sess_at > SESSION_AGE or (renew and time.time() - _sess_at > 2):
+            _sess, _sess_at = _new_session(), time.time()
+        gap = MIN_GAP - (time.time() - _last_call)
+        if gap > 0:
+            time.sleep(gap)
+        _last_call = time.time()
+        return _sess.cookies.copy()
+    finally:
+        _lock.release()
 
 
 def _api(path: str, params: dict) -> dict:
@@ -49,17 +69,11 @@ def _api(path: str, params: dict) -> dict:
         raise UpstreamError("NSE disabled by DISABLE_NSE")
 
     def go():
-        global _sess, _sess_at, _last_call
-        with _lock:
+        with _slots:      # a slow answer holds up its own caller, not everybody
             for attempt in (0, 1):
-                if _sess is None or time.time() - _sess_at > SESSION_AGE or attempt == 1:
-                    _sess, _sess_at = _new_session(), time.time()
-                gap = MIN_GAP - (time.time() - _last_call)
-                if gap > 0:
-                    time.sleep(gap)
-                _last_call = time.time()
-                r = _sess.get(API + path, params=params, timeout=10,
-                              headers={"Referer": HOME, "Accept": "application/json"})
+                cookies = _turn(renew=attempt == 1)
+                r = net.get(API + path, params=params, timeout=(4, 10), cookies=cookies,
+                            headers={"Referer": HOME, "Accept": "application/json", "Accept-Language": LANG})
                 if r.status_code in (401, 403) and attempt == 0:
                     continue  # cookies rejected: new session, retry once
                 r.raise_for_status()
@@ -77,13 +91,25 @@ def _parse_date(s: str) -> dt.date:
     return dt.datetime.strptime(s, "%d-%b-%Y").date()
 
 
-def contract_info(symbol: str) -> Dict:
+_months: tuple = (0.0, [])      # when, and the expiry dates NSE last listed for a stock
+
+
+def stock_months() -> List[dt.date]:
+    """Expiry dates NSE listed for some stock in the last six hours. Every stock has the same monthly
+    expiries, so this saves a request the first time another one is looked at."""
+    return _months[1] if time.time() - _months[0] < 6 * 3600 else []
+
+
+def contract_info(symbol: str, stock: bool = False) -> Dict:
     """{'expiries': [date...], 'strikes': [float...]} - cached 6h (stale up to 2 days)."""
     def fetch():
         j = _api("option-chain-contract-info", {"symbol": symbol})
         exps = [_parse_date(x) for x in j.get("expiryDates") or []]
         if not exps:
             raise UpstreamError(f"NSE: no expiries for {symbol}")
+        if stock:
+            global _months
+            _months = (time.time(), exps)
         strikes = sorted({float(x) for x in j.get("strikePrice") or []})
         return {"expiries": exps, "strikes": strikes}
     val, _ = CACHE.get(("nse_ci", symbol), 6 * 3600, fetch, stale_ttl=2 * 86400)
@@ -168,7 +194,7 @@ def lot_sizes() -> Dict[str, float]:
     """Official F&O lot sizes for the nearest listed month, from NSE's public archive CSV."""
     def fetch():
         def go():
-            r = session().get(LOTS_CSV, timeout=10)
+            r = net.get(LOTS_CSV, timeout=10)
             r.raise_for_status()
             out = parse_lots(r.text)
             if not out:

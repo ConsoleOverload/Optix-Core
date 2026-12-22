@@ -47,10 +47,11 @@ export function positionsTable(list, dk, { full = false, sort = null, emptyHtml 
       <td data-l="P&amp;L" data-cell="pl">—</td>
       ${full ? '<td data-l="Value" data-cell="value">—</td><td data-l="Δ units" data-cell="delta">—</td><td data-l="Θ /day" data-cell="theta">—</td><td data-l="Expires in" data-cell="left">—</td>' : `
       <td class="c" data-l="Stop-loss"><label class="sr-only" for="sl-${id}">Stop-loss for ${esc(contract(p))}</label>
-        <input class="input sm num" id="sl-${id}" type="number" step="any" min="0" inputmode="decimal" data-level="sl" data-pid="${id}" data-focus="sl-${id}" value="${esc(p.sl)}" placeholder="${long ? 'below' : 'above'}"></td>
+        <input class="input sm num" id="sl-${id}" type="number" step="any" min="0" inputmode="decimal" data-level="sl" data-pid="${id}" data-focus="sl-${id}" value="${esc(p.sl)}" ${p.trail ? `title="Trailing: follows the price at a distance of ${esc(p.trail)}"` : ''} placeholder="${long ? 'below' : 'above'}"></td>
       <td class="c" data-l="Target"><label class="sr-only" for="tp-${id}">Target for ${esc(contract(p))}</label>
         <input class="input sm num" id="tp-${id}" type="number" step="any" min="0" inputmode="decimal" data-level="tp" data-pid="${id}" data-focus="tp-${id}" value="${esc(p.tp)}" placeholder="${long ? 'above' : 'below'}"></td>`}
-      <td class="act"><button type="button" class="btn btn-secondary btn-sm" data-exit="${id}" aria-label="Exit ${esc(contract(p))}">Exit</button></td>
+      <td class="act"><button type="button" class="btn btn-secondary btn-sm" data-exit="${id}" aria-label="Exit ${esc(contract(p))}">Exit</button>
+        ${full ? '' : `<button type="button" class="btn btn-quiet btn-sm" data-manage="${id}" aria-label="More for ${esc(contract(p))}: part exit, trailing stop, whole strategy">More…</button>`}</td>
     </tr>`;
   }).join('');
   return `<table class="tbl cards"><thead><tr>

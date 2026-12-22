@@ -4,13 +4,15 @@ import { serverNow } from './api.js';
 import { deskMetrics, greeksOf, margin, analyzePayoff, quote, atmIv } from './pricing.js';
 import { positionsTable, updatePositionCells } from './positions.js';
 import { lineChart } from './charts.js';
-import { $, esc, icon, money, px, num, pct, tone, sig, DESKS, timeIn } from './util.js';
+import { $, esc, icon, money, px, num, pct, tone, sig, DESKS, timeIn, keepFocus, setHtml } from './util.js';
 
 let range = '1W';
 let sort = null;
 const RANGES = { '1D': 864e5, '1W': 7 * 864e5, '1M': 30 * 864e5, All: Infinity };
 
-export function renderPortfolio() {
+let exposureAt = 0;
+export function renderPortfolio() { exposureAt = 0; keepFocus($('#view-portfolio'), draw); }
+function draw() {
   const root = $('#view-portfolio'), dk = S.viewDesk;
   root.innerHTML = `
     <div class="view-head"><div><h1 id="h-portfolio" tabindex="-1">Portfolio</h1>
@@ -82,31 +84,32 @@ export function updatePortfolio() {
     if (pl) { pl.textContent = `${money(x.pnl, d, { sign: true })} · ${pct(x.ret * 100)}`; pl.className = 'pl ' + tone(x.pnl); }
   }
   const k = (label, v, sub = '', cls = '', tip = '') => `<div class="kpi"><dt ${tip ? `title="${esc(tip)}"` : ''}>${label}</dt><dd class="${cls}">${v}</dd>${sub ? `<div class="sub">${sub}</div>` : ''}</div>`;
-  $('#pfKpis').innerHTML =
+  setHtml($('#pfKpis'),
     k('Equity', money(m.eq, dk), m.known ? 'Cash plus positions at mark' : 'Some marks still loading', '', 'Cash plus the market value of option positions plus unrealised P&L on perpetuals') +
     k('Cash', money(m.cash, dk), `Starting capital ${money(m.start, dk)}`) +
     k('Margin in use', money(m.margin, dk), 'Estimate (SPAN-like)', '', 'Approximate margin for short options and perpetuals') +
     k('Buying power', money(m.available, dk), 'Cash less margin in use') +
     k('Unrealised P&amp;L', money(m.upl, dk, { sign: true }), `${m.open} open position${m.open === 1 ? '' : 's'}`, tone(m.upl)) +
     k('Realised P&amp;L', money(m.real, dk, { sign: true }), 'Closed and settled trades', tone(m.real)) +
-    k('Total return', pct(m.ret * 100), money(m.pnl, dk, { sign: true }) + ' vs starting capital', tone(m.pnl));
+    k('Total return', pct(m.ret * 100), money(m.pnl, dk, { sign: true }) + ' vs starting capital', tone(m.pnl)));
   $('#pfAsOf').textContent = `Valued ${timeIn(serverNow(), dk, true)}`;
   updatePositionCells($('#pfPos'), dk);
-  renderExposure();
+  if (Date.now() - exposureAt >= 5000) { exposureAt = Date.now(); renderExposure(); }      // the heavy table: every 5 s is plenty
 }
 
-function renderEquity() {
+export function renderEquity() {
+  if (!$('#pfEqChart')) return;
   const dk = S.viewDesk, pts = (S.pf[dk].equity || []), from = serverNow() - RANGES[range];
   const inRange = pts.filter(p => p.t >= from);
   const cap = $('#pfEqCap'), box = $('#pfEqChart');
   if (inRange.length < 2) {
     box.innerHTML = `<div class="empty"><h3>Not enough equity history ${range === 'All' ? 'yet' : 'in this range'}</h3>
-      <p>Paper Desk records this desk's equity every 5 minutes while it is open, and after each trade. ${pts.length ? `${pts.length} snapshot${pts.length === 1 ? '' : 's'} recorded so far; try a longer range.` : 'Check back after some trading.'}</p></div>`;
+      <p>The server records this desk's equity every 5 minutes while you hold positions and the market is open, and after each trade. ${pts.length ? `${pts.length} snapshot${pts.length === 1 ? '' : 's'} recorded so far; try a longer range.` : 'Check back after some trading.'}</p></div>`;
     cap.textContent = '';
     $('#pfEqRead').textContent = '';
     return;
   }
-  cap.textContent = `${inRange.length} snapshots recorded while the desk was open (every 5 minutes and after trades). Gaps mean Paper Desk was closed; no values are filled in.`;
+  cap.textContent = `${inRange.length} snapshots recorded by the server (every 5 minutes and after trades). Gaps mean no positions or no live prices; no values are filled in.`;
   lineChart(box, {
     series: [{ name: 'Equity', points: inRange.map(p => ({ x: p.t, y: p.eq })), color: 'var(--c1)', area: true }],
     xType: 'time', zero: false, height: 200, yFmt: v => money(v, dk), readout: $('#pfEqRead'), minSpan: Math.abs(inRange[inRange.length - 1].eq) * 0.01,
@@ -146,7 +149,7 @@ function renderExposure() {
       <td>${sig(g)}</td><td class="${tone(t)}">${money(t, dk, { sign: true })}</td><td>${money(v, dk, { sign: true })}</td>
       <td>${money(margin(ps), dk)}</td><td>${worst}</td></tr>`;
   }).join('');
-  box.innerHTML = `<table class="tbl"><thead><tr><th class="l" scope="col">Underlying</th><th scope="col">Spot</th>
+  setHtml(box, `<table class="tbl"><thead><tr><th class="l" scope="col">Underlying</th><th scope="col">Spot</th>
       <th scope="col" title="Net delta in units of the underlying">Net Δ (units)</th><th scope="col" title="Delta × spot, in ${DESKS[dk].code}">Δ notional</th>
       <th scope="col" title="Change in delta per 1-point move">Γ per point</th><th scope="col" title="Value change per calendar day">Θ per day</th>
       <th scope="col" title="Value change per 1 point of implied volatility">ν per vol pt</th><th scope="col">Margin (est.)</th>
@@ -154,5 +157,8 @@ function renderExposure() {
     <tbody>${rows}</tbody>
     <tfoot><tr><td class="l">Desk total</td><td></td><td>—</td><td class="${tone(totDn)}">${money(totDn, dk, { sign: true })}</td><td>—</td>
       <td class="${tone(totTh)}">${money(totTh, dk, { sign: true })}</td><td>—</td><td>${money(margin(s.pos), dk)}</td><td></td></tr></tfoot></table>
-    ${complete ? '' : '<p class="foot-note">Some prices are still loading; totals will update.</p>'}`;
+    ${complete ? '' : '<p class="foot-note">Some prices are still loading; totals will update.</p>'}`);
 }
+
+// what main.js calls on the view on screen
+export { renderPortfolio as render, renderPortfolio as refresh, updatePortfolio as update };

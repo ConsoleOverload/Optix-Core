@@ -12,15 +12,16 @@ globalThis.window = globalThis;
 globalThis.location = { href: '' };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 
-const { esc, safeCell, toCsv, shortDate, weekday } = await import('../static/js/util.js');
+const { esc, safeCell, toCsv, shortDate, weekday, money } = await import('../static/js/util.js');
 const { S } = await import('../static/js/state.js');
 const { positionsTable, ordersTable, updatePositionCells } = await import('../static/js/positions.js');
 const { orderFee } = await import('../static/js/costs.js');
-const { attribute, verdict, strategies, patterns } = await import('../static/js/coach.js');
+const { attribute, verdict, strategies, patterns, predictionScore } = await import('../static/js/coach.js');
 const persist = await import('../static/js/persist.js');
-const { margin, probProfit, analyzePayoff, N, YEAR_MS, bs } = await import('../static/js/pricing.js');
-const { nextId } = await import('../static/js/trade.js');
-const { pollingPaused, pollActive } = await import('../static/js/market.js');
+const { api } = await import('../static/js/api.js');
+const { margin, closedReason, toTick, probProfit, analyzePayoff, N, YEAR_MS, bs } = await import('../static/js/pricing.js');
+const { placeOptions } = await import('../static/js/trade.js');
+const { pollingPaused, pollActive, strikesHeld, warm } = await import('../static/js/market.js');
 const { strikeIndex } = await import('../static/js/oi.js');
 const { plainWords, dateSteps } = await import('../static/js/ticket.js');
 
@@ -60,49 +61,31 @@ test('a row without the expected cells is skipped', () => {
   updatePositionCells({ querySelectorAll: () => [{ dataset: { pid: '1' }, querySelector: () => null }] }, 'GL');
 });
 
-test('a save adopts what the server stored but keeps ids already handed out', async () => {
-  S.pf.IN = desk({ junk: 1 }); S.pf.GL = desk();
-  let sent = 0;
-  globalThis.fetch = async (_u, o) => { sent++; await sleep(10); const b = JSON.parse(o.body); delete b.junk; return reply(200, { state: { ...b, rev: 1 }, events: [] }); };
-  persist.save('IN');
-  const flushed = persist.flushSaves();
-  nextId('IN'); nextId('IN');
-  await flushed;
-  assert.deepEqual([sent, S.pf.IN.rev, S.pf.IN.uid, 'junk' in S.pf.IN], [1, 1, 2, false]);
+const answer = (dk, st, o = {}) => reply(200, { desk: dk, state: { ...desk(), h: '0.0.0.0', ...st }, ...o });
+test('commands carry a key and take over the answer', async () => {
+  persist.adopt('IN', desk({ h: '0.1.0.0', journal: [{ id: 1 }] }));
+  let sent;
+  globalThis.fetch = async (_u, o) => { sent = JSON.parse(o.body); const { journal: _j, equity: _e, ...st } = desk({ rev: 1, cash: 5, h: '0.2.0.0' }); return reply(200, { desk: 'IN', state: { ...st, append: { journal: [{ id: 2 }] } }, message: 'ok' }); };
+  const d = await persist.act('/x', 'IN', { a: 1 });
+  assert.deepEqual([d.message, sent.a, sent.desk, sent.h, sent.key.length > 10], ['ok', 1, 'IN', '0.1.0.0', true]);
+  assert.deepEqual([S.pf.IN.cash, S.pf.IN.journal.map(j => j.id), 'append' in S.pf.IN], [5, [1, 2], false]);
 });
 
-test('flush waits for a running save and then sends the newer edit', async () => {
-  S.pf.IN = desk();
-  const seen = [];
-  globalThis.fetch = async (_u, o) => { const b = JSON.parse(o.body); seen.push([b.cash, b.rev]); await sleep(20); return reply(200, { state: { ...b, rev: b.rev + 1 }, events: [] }); };
-  persist.save('IN');
-  const first = persist.flushSaves();
-  S.pf.IN.cash = 42; persist.save('IN');
-  await persist.flushSaves();
-  await first;
-  assert.deepEqual(seen, [[100, 0], [42, 1]]);
-  assert.deepEqual([S.pf.IN.cash, S.pf.IN.rev, persist.hasUnsaved()], [42, 2, false]);
+test('a dropped connection repeats the same command once', async () => {
+  persist.adopt('IN', desk());
+  const keys = [];
+  globalThis.fetch = async (_u, o) => { keys.push(JSON.parse(o.body).key); if (keys.length === 1) throw new Error('offline'); return answer('IN', { rev: 1 }); };
+  await persist.act('/x', 'IN');
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
 });
 
-test('a failed save stays pending and is not lost', async () => {
-  S.pf.IN = desk({ cash: 7 });
-  globalThis.fetch = async () => { throw new Error('offline'); };
-  persist.save('IN');
-  await persist.flushSaves();
-  assert.equal(persist.hasUnsaved(), true);
-  persist.applyPortfolios({ IN: desk({ cash: 999 }) });
-  assert.equal(S.pf.IN.cash, 7);
-  globalThis.fetch = async (_u, o) => reply(200, { state: JSON.parse(o.body), events: [] });
-  await persist.retrySaves();
-  assert.equal(persist.hasUnsaved(), false);
-});
-
-test('a conflict loads the server state', async () => {
-  S.pf.IN = desk({ cash: 1 });
-  globalThis.fetch = async () => reply(409, { error: 'x', state: desk({ cash: 55, rev: 9 }) });
-  persist.save('IN');
-  await persist.flushSaves();
-  assert.deepEqual([S.pf.IN.cash, S.pf.IN.rev, persist.hasUnsaved()], [55, 9, false]);
+test('a refusal is passed on and changes nothing', async () => {
+  persist.adopt('GL', desk({ cash: 7 }));
+  S.inst = { SOL: { sym: 'SOL', desk: 'GL', lot: 1 } };
+  globalThis.fetch = async u => (String(u).includes('sync') ? reply(200, { portfolios: {} }) : reply(422, { error: 'Not enough virtual funds' }));
+  const r = await placeOptions([{ id: 1, u: 'SOL', K: 1, c: 'C', s: 1, lots: 1, exp: 'x', expTs: Date.now() + 1e9 }]);
+  assert.deepEqual([r.ok, r.message, S.pf.GL.cash], [false, 'Not enough virtual funds', 7]);
 });
 
 test('polling rests whenever the page is hidden', () => {
@@ -116,41 +99,20 @@ test('charges and margin match the server', () => {
   S.costs = RATES; S.pf.IN = desk(); S.pf.GL = desk();
   for (const c of CASES.orders) near(orderFee(c.desk, c.sym, c.c, c.q, c.px, c.spot, c.maker), c.fee, 1e-5);
   S.inst.SOL = { sym: 'SOL', desk: 'GL', lot: 1 };
-  for (const c of CASES.margins) { S.spot.SOL = c.spot; near(margin(c.legs.map(([x, K, q, e]) => ({ u: 'SOL', c: x, K, q, e, lev: 5 }))), c.margin, 1e-9); }
+  for (const c of CASES.margins) { S.spot.SOL = c.spot; S.perp.SOL = c.perp ?? null; near(margin(c.legs.map(([x, K, q, e]) => ({ u: 'SOL', c: x, K, q, e, lev: 5 }))), c.margin, 1e-9); }
+  S.perp.SOL = null;
   S.pf.IN.costs = false;
   assert.equal(orderFee('IN', 'NIFTY', 'C', 65, 100, 1), 0);
   S.costs = null;
 });
 
-test('unchanged history is not sent again', async () => {
-  const old = [{ id: 1, pl: 5 }];
-  persist.adopt('IN', desk({ journal: old, equity: [{ t: 1 }], cash: 1 }));
-  const sent = [];
-  globalThis.fetch = async (_u, o) => {
-    const b = JSON.parse(o.body); sent.push(b);
-    return reply(200, { state: { ...b, rev: b.rev + 1 }, events: [] });
-  };
-  S.pf.IN.cash = 2; persist.save('IN'); await persist.flushSaves();
-  assert.deepEqual([sent[0].cash, 'journal' in sent[0], 'equity' in sent[0]], [2, false, false]);
-  assert.deepEqual([S.pf.IN.journal, S.pf.IN.rev], [old, 1]);           // still here after the reply left it out
-  S.pf.IN.journal[0].note = 'x'; persist.save('IN'); await persist.flushSaves();
-  assert.deepEqual([sent[1].journal[0].note, 'equity' in sent[1]], ['x', false]);
-  S.pf.IN.cash = 3; persist.save('IN'); await persist.flushSaves();
-  assert.equal('journal' in sent[2], false);
-});
-
-test('sync adopts server changes but never an unsaved desk', async () => {
-  persist.adopt('IN', desk({ rev: 3 })); persist.adopt('GL', desk({ rev: 1 }));
+test('sync adopts server changes, but never older ones', async () => {
+  persist.adopt('IN', desk({ rev: 3, h: '0.0.0.0' })); persist.adopt('GL', desk({ rev: 1, h: '0.0.0.0' }));
   let url;
   globalThis.fetch = async u => { url = u; return reply(200, { portfolios: { GL: desk({ rev: 2, cash: 77 }), IN: desk({ rev: 2, cash: 1 }) } }); };
   await persist.sync();
-  assert.match(url, /IN=3&GL=1/);
-  assert.deepEqual([S.pf.GL.cash, S.pf.IN.cash], [77, 100]);              // an older revision is ignored
-  S.pf.GL.cash = 5; persist.save('GL');
-  globalThis.fetch = async u => (String(u).includes('sync') ? reply(200, { portfolios: { GL: desk({ rev: 9, cash: 0 }) } }) : reply(200, { state: desk({ rev: 3, cash: 5 }), events: [] }));
-  await persist.sync();
-  assert.equal(S.pf.GL.cash, 5);
-  await persist.flushSaves();
+  assert.match(url, /IN=3&GL=1&hIN=0\.0\.0\.0/);
+  assert.deepEqual([S.pf.GL.cash, S.pf.IN.cash], [77, 100]);
 });
 
 test('the coach splits a result into parts that add up', () => {
@@ -191,9 +153,17 @@ test('legacy import refunds options that have no expiry', async () => {
   S.inst = { NIFTY: { sym: 'NIFTY', desk: 'IN', lot: 65 } };
   S.pf.IN = desk(); S.pf.GL = desk();
   store.set('paperdesk.v2.IN', JSON.stringify({ cash: 50, START: 100, pos: [{ u: 'NIFTY', c: 'C', q: 2, e: 25 }, { u: 'NIFTY', c: 'P', q: 1, e: 1, exp: '2030-01-01' }] }));
-  globalThis.fetch = async (_u, o) => reply(200, { state: JSON.parse(o.body), events: [] });
+  let sent;
+  globalThis.fetch = async (_u, o) => { sent = JSON.parse(o.body).data; return answer('IN', { rev: 1 }); };
   assert.equal(await persist.importLegacy(), 1);
-  assert.deepEqual([S.pf.IN.cash, S.pf.IN.pos.length], [100, 1]);
+  assert.deepEqual([sent.cash, sent.pos.length], [100, 1]);
+});
+
+test('prediction score compares odds with results', () => {
+  const t = (g, pop, pl) => ({ g, id: g, t1: g, pop, pl, fee: 0, c: 'F', q: 1 });
+  assert.equal(predictionScore([{ id: 1, t1: 1, pl: 5 }]), null);
+  const s = predictionScore([t(1, 0.6, 5), t(1, 0.6, -9), t(2, 0.6, 3), t(3, 0.2, -1)]);      // legs of one strategy count once
+  assert.deepEqual([s.n, +s.actual.toFixed(2), s.bands.map(b => [b.n, b.actual])], [3, 0.33, [[1, 0], [2, 0.5]]]);
 });
 
 test('capital for a defined-risk spread equals its maximum loss', () => {
@@ -258,12 +228,83 @@ test('the payoff is explained in words', () => {
   assert.equal(t, 'Profit has no upper limit. Worst case: you lose ₹500. You break even near 101.00 and 105.00.');
 });
 
-test('closing the page sends unsaved work once', () => {
-  S.pf.IN = desk();
-  let n = 0;
-  globalThis.fetch = async () => { n++; return reply(200, { state: desk(), events: [] }); };
-  persist.save('IN');
-  persist.saveOnUnload(); persist.saveOnUnload();
-  assert.equal(n, 1);
-  setTimeout(() => process.exit(process.exitCode ?? 0), 50).unref();
+test('an edited trade replaces the old one, and only that one', () => {
+  S.pf.GL = desk({ journal: [{ id: 1 }, { id: 2 }], equity: [{ t: 1 }] });
+  const before = S.pf.GL.journal;
+  persist.adopt('GL', { ...desk({ rev: 1 }), journal: undefined, equity: undefined, h: 'x', edit: [[2, { id: 2, note: 'plan' }]] });
+  assert.deepEqual(S.pf.GL.journal, [{ id: 1 }, { id: 2, note: 'plan' }]);
+  assert.deepEqual([before[1].note, S.pf.GL.equity.length, 'edit' in S.pf.GL], [undefined, 1, false]);
+});
+
+test('only strikes outside the window are asked for, so most viewers share one answer', () => {
+  const rows = Array.from({ length: 41 }, (_, i) => ({ k: 100 + i }));
+  S.chains = { 'SOL|E': { sym: 'SOL', rows, atm_strike: 120 } };
+  S.pf = { IN: desk(), GL: desk({ pos: [120, 105, 101, 139, 300].map(K => ({ u: 'SOL', c: 'C', K, exp: 'E' })) }) };
+  S.basket = [];
+  assert.deepEqual(strikesHeld('SOL', 'E', 20).sort((a, b) => a - b), [101, 139, 300]);      // those at the edge as well: the window moves with the price
+  assert.equal(strikesHeld('SOL', 'F', 20).length, 0);
+  S.chains = {};
+  assert.equal(strikesHeld('SOL', 'E', 20).length, 5);
+});
+
+test('a chain the user points at is fetched once and used when it is opened', async () => {
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; await sleep(20); return reply(200, { sym: 'ETH', expiry: 'E', spot: 1, expiries: [], rows: [], server_time: Date.now(), v: 'a' }); };
+  Object.assign(S, { und: 'ETH', active: {}, chains: {}, chainErr: {}, basket: [], pf: { IN: desk(), GL: desk() } });
+  warm('ETH'); warm('ETH');
+  await pollActive();
+  assert.equal(calls, 1);
+  assert.equal(S.active.ETH, 'E');
+  warm('ETH');                                            // fresh enough already
+  assert.equal(calls, 1);
+});
+
+// ------------------------------------------------------------------ Strategy Finder
+const finder = await import('../static/js/finder.js');
+const flat = (o = {}) => {      // options at their fair price, no gap and no charges unless asked for
+  const S0 = 100, vol = 0.2, T = 30 / 365, ks = Array.from({ length: 21 }, (_, i) => 90 + i), gap = o.gap || 0;
+  const { pts } = finder.odds(S0, vol, T, 0, () => true, 0.5);
+  const fair = (K, c) => pts.reduce((a, x) => a + x.m * Math.max(0, c === 'C' ? x.x - K : K - x.x), 0);
+  return { S0, vol, T, ks, inside: x => x >= 103, sure: 0.6, price: (K, c, s) => fair(K, c) * (1 + s * gap), fee: () => 0, lot: 1, risk: 50, ...o };
+};
+test('the finder changes the odds only as far as the view says', () => {
+  const inside = x => x > 103, { pts, p } = finder.odds(100, 0.2, 30 / 365, 0, inside, 0.6);
+  near(pts.reduce((a, o) => a + o.v, 0), 1); near(pts.filter(o => o.is).reduce((a, o) => a + o.v, 0), 0.6);
+  near(p, 1 - N((Math.log(1.03) + 0.02 * 30 / 365) / (0.2 * Math.sqrt(30 / 365))), 0.03);
+  const out = pts.filter(o => !o.is);
+  near(out[3].v / out[9].v, out[3].m / out[9].m);         // proportions inside each group stay as they were
+});
+test('at fair prices nothing has an edge without a view, and a gap costs exactly what it should', () => {
+  const same = finder.odds(100, 0.2, 30 / 365, 0, x => x >= 103, 0.5).p;
+  for (const x of finder.search(flat({ sure: 0.6 })).best) near(x.market, 0, 1e-6);
+  assert.equal(finder.search(flat({ sure: same, gap: 0.01 })).best.length, 0);
+});
+test('every suggestion keeps to the risk limit, checked independently', () => {
+  for (const [name, inside, kinds] of [['up', x => x >= 103, ['bull_call', 'call', 'bull_put', 'call_fly']], ['down', x => x <= 97, ['bear_put', 'put', 'bear_call', 'put_fly']],
+    ['range', x => x > 96 && x < 104, ['condor', 'fly', 'call_fly', 'put_fly']], ['move', x => Math.abs(x - 100) > 7, ['straddle', 'strangle']]]) {
+    const r = finder.search(flat({ inside, sure: 0.8, gap: 0.01, fee: () => 0.2, endFee: () => 0.1 }));
+    assert.ok(r.tried > 1000 && r.best.length, `${name} ${r.tried}`);
+    assert.ok(kinds.includes(r.best[0].type), `${name}: ${r.best[0].type}`);
+    assert.equal(new Set(r.best.map(x => x.type)).size, r.best.length);
+    for (const x of r.best) {
+      const pl = S1 => x.legs.reduce((a, l) => a + l.s * l.n * x.q * (Math.max(0, l.c === 'C' ? S1 - l.K : l.K - S1) - l.e), 0);
+      const worst = -Math.min(...Array.from({ length: 4001 }, (_, i) => pl(i / 10))) + 0.3 * x.legs.length;
+      assert.ok(x.maxLoss <= 50 && Math.abs(worst - x.maxLoss) < 1e-6, `${x.type} ${worst} ${x.maxLoss}`);
+      assert.ok(x.right > x.market, x.type);
+    }
+  }
+});
+test('nothing is suggested when it cannot be afforded, sized or priced', () => {
+  const poor = finder.search(flat({ risk: 0.001 }));
+  assert.ok(!poor.best.length && poor.least > 0.001);
+  assert.equal(finder.search(flat({ funds: 0 })).best.length, 0);
+  assert.equal(finder.search(flat({ price: () => null })).tried, 0);
+});
+test('a view in words', () => {
+  const p = t => finder.parse(t, 25000);
+  assert.deepEqual(p('NIFTY between 25,000 and 26,000 by 29 Dec, risk ₹5000'), { risk: 5000, by: [12, 29], a: 25000, b: 26000, view: 'between' });
+  assert.deepEqual(p('above 25.5k, 70% sure'), { sure: 0.7, a: 25500, view: 'above' });
+  assert.deepEqual(p('falls 2% risking 10k'), { risk: 10000, view: 'below', a: 24500 });
+  assert.deepEqual(p('I am bearish'), { view: 'below', a: 25000 });
+  assert.deepEqual([p('a big move').view, p('sideways').view, p('24800-25200').view, p('hello').view], ['move', 'between', 'between', undefined]);
 });

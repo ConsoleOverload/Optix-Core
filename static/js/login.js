@@ -23,20 +23,45 @@
     $('#capGL').textContent = '$' + new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(c.start_capital.GL);
   }).catch(function () { /* keep defaults */ });
 
+  var TEXT = {      // title, line below it, button
+    in: ['Welcome back', 'Sign in to continue to your desk.', 'Sign in'],
+    up: ['Create your account', 'Your balances, positions and journal will be saved to this account.', 'Create account'],
+    reset: ['Reset your password', 'Use the recovery code from when you made the account. You will be signed out everywhere else, and two-step sign-in is turned off.', 'Set new password'],
+  };
   function setMode(m) {
     mode = m;
-    var up = m === 'up';
-    $('#modeIn').setAttribute('aria-pressed', String(!up));
-    $('#modeUp').setAttribute('aria-pressed', String(up));
-    $('#nameRow').hidden = !up;
-    $('#passwordHint').hidden = !up;
-    $('#authTitle').textContent = up ? 'Create your account' : 'Welcome back';
-    $('#authSub').textContent = up ? 'Your balances, positions and journal will be saved to this account.' : 'Sign in to continue to your desk.';
-    $('#submitBtn').textContent = up ? 'Create account' : 'Sign in';
-    $('#password').setAttribute('autocomplete', up ? 'new-password' : 'current-password');
+    $('#modeIn').setAttribute('aria-pressed', String(m !== 'up'));
+    $('#modeUp').setAttribute('aria-pressed', String(m === 'up'));
+    $('#nameRow').hidden = m !== 'up';
+    $('#recoveryRow').hidden = m !== 'reset';
+    $('#passwordHint').hidden = m === 'in';
+    $('#codeRow').hidden = true;
+    $('#code').value = '';
+    $('#signinRow').hidden = m !== 'in';
+    $('#passwordLabel').textContent = m === 'reset' ? 'New password' : 'Password';
+    $('#authTitle').textContent = TEXT[m][0];
+    $('#authSub').textContent = TEXT[m][1];
+    $('#submitBtn').textContent = TEXT[m][2];
+    $('#password').setAttribute('autocomplete', m === 'in' ? 'current-password' : 'new-password');
     clearErrors();
-    (up ? $('#display_name') : $('#username')).focus();
+    (m === 'up' ? $('#display_name') : $('#username')).focus();
   }
+  $('#forgotBtn').addEventListener('click', function () { $('#password').value = ''; setMode('reset'); });
+
+  /** Show the recovery code once before going in. */
+  function showCode(code) {
+    ['#authForm', '#authTitle', '#authSub', '.auth-card > .seg', '.divider', '#demoBtn'].forEach(function (s) { $(s).hidden = true; });
+    $('#cpCode').textContent = code;
+    $('#codePanel').hidden = false;
+    $('#cpH').focus();
+  }
+  $('#cpGo').addEventListener('click', function () { location.href = '/'; });
+  $('#cpCopy').addEventListener('click', function () {
+    var b = this;
+    navigator.clipboard.writeText($('#cpCode').textContent).then(function () { b.textContent = 'Copied'; }, function () {
+      getSelection().selectAllChildren($('#cpCode')); b.textContent = 'Selected: press Ctrl C';
+    });
+  });
   $('#modeIn').addEventListener('click', function () { setMode('in'); });
   $('#modeUp').addEventListener('click', function () { setMode('up'); });
 
@@ -77,7 +102,7 @@
     }
     var d = null;
     try { d = await r.json(); } catch (e) { /* non-JSON */ }
-    if (!r.ok) throw new Error((d && (d.error || (typeof d.detail === 'string' && d.detail))) || 'Something went wrong (HTTP ' + r.status + '). Please try again.');
+    if (!r.ok) throw Object.assign(new Error((d && (d.error || (typeof d.detail === 'string' && d.detail))) || 'Something went wrong (HTTP ' + r.status + '). Please try again.'), { need: d && d.need });
     return d;
   }
 
@@ -88,15 +113,23 @@
     var u = $('#username').value.trim(), p = $('#password').value, bad = false;
     if (u.length < 3) { fieldError('username', 'Enter a username or email of at least 3 characters.'); bad = true; }
     else if (!/^[A-Za-z0-9_.@+-]+$/.test(u)) { fieldError('username', 'Use letters, digits and . _ @ + - only.'); bad = true; }
-    if (p.length < 8) { fieldError('password', mode === 'up' ? 'Choose a password of at least 8 characters.' : 'Enter your password (at least 8 characters).'); bad = true; }
+    if (p.length < 8) { fieldError('password', mode !== 'in' ? 'Choose a password of at least 8 characters.' : 'Enter your password (at least 8 characters).'); bad = true; }
     if (bad) { ($('#username').getAttribute('aria-invalid') ? $('#username') : $('#password')).focus(); return; }
     setBusy(true, $('#submitBtn'));
     try {
-      await post(mode === 'up' ? '/api/auth/signup' : '/api/auth/login', { username: u, password: p, display_name: $('#display_name').value.trim() });
-      location.href = '/';
+      var d = await post('/api/auth/' + { in: 'login', up: 'signup', reset: 'reset' }[mode], { username: u, password: p, display_name: $('#display_name').value.trim(),
+        remember: $('#remember').checked, code: $('#code').value.trim(), recovery_code: $('#recovery').value.trim() });
+      if (d.recovery_code) showCode(d.recovery_code); else location.href = '/';
     } catch (err) {
-      $('#formErr').textContent = err.message;
       setBusy(false, $('#submitBtn'));
+      if (err.need === 'code') {
+        var first = $('#codeRow').hidden;
+        $('#codeRow').hidden = false;
+        $('#code').value = '';
+        $('#code').focus();
+        if (first) { $('#authSub').textContent = err.message; return; }
+      }
+      $('#formErr').textContent = err.message;
     }
   });
 

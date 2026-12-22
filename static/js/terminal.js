@@ -1,19 +1,19 @@
 // Terminal view: market header, chart panel, chain, ticket and the positions/orders/activity
 // workspace. Also owns instrument switching and the expiry roll (judged on the server clock).
 import { alertsPanel, bindAlerts } from './alerts.js';
-import { openReview } from './coach.js';
 import { S, on, curDesk, deskOf, emit, getPref, setPref } from './state.js';
 import { serverNow } from './api.js';
-import { getChain, chainKey, expiryInfo, priceInfo, deskMetrics } from './pricing.js';
+import { getChain, chainKey, expiryInfo, priceInfo, deskMetrics, closedReason } from './pricing.js';
 import { pollActive, feedStatus } from './market.js';
 import { renderExpiryBar, renderChain, renderNotices, updateChain, updateCountdown, initChain } from './chain.js';
 import { renderTicket, initTicket, addLeg, updateTicket, purgeExpiredLegs } from './ticket.js';
 import { positionsTable, updatePositionCells, ordersTable, updateOrderCells } from './positions.js';
-import { exitPosition, exitMany, cancelOrders, setLevel } from './trade.js';
-import { save, requestSettle, recordEquity, legacyData, importLegacy } from './persist.js';
+import { exitPositions, cancelOrders, setLevels } from './trade.js';
+import { watched, toggleWatch } from './watchlist.js';
+import { requestSettle, legacyData, importLegacy, review } from './persist.js';
 import { setPickerLabel } from './picker.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
-import { $, esc, icon, money, px, pct, tone, timeIn, ago, contract, localDateTime, DESKS, KIND_LABEL, expiryLong, num, shortDate, keepFocus } from './util.js';
+import { $, esc, icon, money, px, pct, tone, timeIn, ago, contract, localDateTime, DESKS, KIND_LABEL, expiryLong, num, shortDate, keepFocus, motion, setHtml } from './util.js';
 
 let wsTab = 'pos';
 let wsSort = null;
@@ -64,7 +64,7 @@ function showExpiry(code) {
 }
 
 export function selectInstrument(sym) {
-  if (!S.inst[sym]) return;
+  if (!S.inst[sym] || S.replay) return;
   S.und = sym;
   tvPick = '';
   setPref('und', sym);
@@ -143,15 +143,23 @@ function renderMarketHeader() {
       <div><dt>Data</dt><dd id="mData">—</dd></div>
       <div><dt title="Implied volatility of the at-the-money strike, annualised">ATM IV</dt><dd id="mIv">—</dd></div>
       <div><dt>Lot size</dt><dd id="mLot">—</dd></div>
-      ${i.has_perp ? '<div><dt title="Perpetual futures mark price">Perp mark</dt><dd id="mPerp">—</dd></div>' : ''}
+      ${i.has_perp && !S.replay ? '<div><dt title="Perpetual futures mark price">Perp mark</dt><dd id="mPerp">—</dd></div>' : ''}
     </dl>
     <div class="mkt-actions">
+      <button type="button" class="icon-btn sm" id="mWatch" aria-pressed="${watched().includes(i.sym)}" title="Watchlist">${icon('star')}<span class="sr-only">On my watchlist</span></button>
       <button type="button" class="icon-btn sm" id="mAlert" title="Set an alert">${icon('bell')}<span class="sr-only">Set an alert</span></button>
+      ${S.features.replay ? `<button type="button" class="btn btn-secondary btn-sm" id="mReplay" title="Practise on a past session, minute by minute">${icon('history', 'ic-sm')}Time Machine</button>` : ''}
       <button type="button" class="btn btn-secondary btn-sm" id="mDesk" title="Go to the ${DESKS[other].name} (${esc(DESKS[other].scope)})">${DESKS[other].name}${icon('arrow-right', 'ic-sm')}</button>
       <button type="button" class="btn btn-secondary btn-sm" id="mChart" aria-pressed="${showChart}" aria-controls="tvPanel">${icon('candles', 'ic-sm')}Chart</button>
     </div>`;
   $('#mChart').addEventListener('click', () => setChart(!showChart));
-  $('#mAlert').addEventListener('click', () => { wsTab = 'al'; renderWorkspace(); $('#workspace').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); $('#alLevel').focus({ preventScroll: true }); });
+  if ($('#mReplay')) $('#mReplay').addEventListener('click', () => import('./replay.js').then(m => m.open()));
+  $('#mWatch').addEventListener('click', e => {
+    const on = toggleWatch(S.und);
+    if (on == null) toast('The watchlist holds up to 12 instruments. Remove one first.', { kind: 'warn' });
+    else e.currentTarget.setAttribute('aria-pressed', String(on));
+  });
+  $('#mAlert').addEventListener('click', () => { wsTab = 'al'; renderWorkspace(); $('#workspace').scrollIntoView({ block: 'nearest', behavior: motion() }); $('#alLevel').focus({ preventScroll: true }); });
   $('#mDesk').addEventListener('click', () => {
     const last = getPref('last' + other);
     selectInstrument(S.inst[last] && deskOf(last) === other ? last : other === 'IN' ? 'NIFTY' : 'BTC');
@@ -260,35 +268,30 @@ function initWorkspace() {
       wsSort = wsSort && wsSort.key === d.sort ? { key: d.sort, dir: wsSort.dir === 'asc' ? 'desc' : 'asc' } : { key: d.sort, dir: d.sort === 'pl' ? 'desc' : 'asc' };
       renderWorkspace();
     } else if (d.exit) {
-      const p = S.pf[dk].pos.find(x => x.id === +d.exit);
-      if (p && exitPosition(dk, p.id, { why: 'Manual exit', kind: 'manual' })) {
-        save(dk); recordEquity(dk, true); emit('portfolio', { desk: dk });
-      }
+      t.disabled = true;
+      if (!(await exitPositions(dk, [+d.exit]))) t.disabled = false;
+    } else if (d.manage) {
+      const p = S.pf[dk].pos.find(x => x.id === +d.manage);
+      if (p) import('./manage.js').then(m => m.managePosition(dk, p));
     } else if (d.review) {
       const j = S.pf[dk].journal[+d.review];
-      if (j) openReview(dk, j);
+      if (j) review(dk, j);
     } else if (d.cancel) {
       cancelOrders(dk, [+d.cancel]);
-      toast('Limit order cancelled.', { kind: 'info' });
     } else if (t.id === 'wsExitAll') exitAllFlow(dk);
     else if (t.id === 'wsCancelAll') cancelAllFlow(dk);
     else if (t.id === 'wsThisOnly') { thisOnly = t.checked; setPref('thisOnly', thisOnly ? '1' : '0'); renderWorkspace(); }
   });
-  ws.addEventListener('change', e => {
+  ws.addEventListener('change', async e => {
     const el = e.target;
     if (!el.dataset.level) return;
     const dk = curDesk(), v = parseFloat(el.value);
     const p = S.pf[dk].pos.find(x => x.id === +el.dataset.pid);
     if (!p) return;
     if (el.value && !(v > 0)) { el.setAttribute('aria-invalid', 'true'); toast('Enter a positive price, or clear the box to remove it.', { kind: 'warn' }); return; }
-    const m = priceInfo(p.u, p.K, p.c, p.exp, p.expTs), sl = el.dataset.level === 'sl';
-    if (el.value && m && (p.q > 0) === sl ? v >= m.v : el.value && m && v <= m.v) {     // it would trigger at once
-      el.setAttribute('aria-invalid', 'true');
-      toast(`${sl ? 'A stop-loss' : 'A target'} on this position must be ${(p.q > 0) === sl ? 'below' : 'above'} the current price of ${px(m.v, dk)}.`, { kind: 'warn' });
-      return;
-    }
+    try { await setLevels(dk, p.id, { [el.dataset.level]: el.value ? v : null }); }
+    catch (err) { el.setAttribute('aria-invalid', 'true'); toast(err.message, { kind: 'warn' }); return; }
     el.removeAttribute('aria-invalid');
-    setLevel(dk, p.id, el.dataset.level, v);
     toast(el.value ? `${el.dataset.level === 'sl' ? 'Stop-loss' : 'Target'} for ${contract(p)} set at ${px(v, dk)}.` : `${el.dataset.level === 'sl' ? 'Stop-loss' : 'Target'} removed for ${contract(p)}.`, { kind: 'info' });
   });
 }
@@ -334,7 +337,7 @@ function updateWorkspaceCells() {
 /** The desk's P&L at a glance, next to its positions. */
 function updateDeskPl(dk) {
   const m = deskMetrics(dk), item = (label, v) => `<span>${label} <b class="num ${tone(v)}">${money(v, dk, { sign: true })}</b></span>`;
-  $('#wsPl').innerHTML = item('Unrealised', m.upl) + item('Realised', m.real) + item('Net P&amp;L', m.pnl);
+  setHtml($('#wsPl'), item('Unrealised', m.upl) + item('Realised', m.real) + item('Net P&amp;L', m.pnl));
   $('#wsPl').title = m.known ? `${DESKS[dk].name}. Net is equity less starting capital.` : 'Some prices are still loading.';
 }
 
@@ -357,6 +360,8 @@ function activityList(dk) {
 async function exitAllFlow(dk) {
   const list = visiblePositions(dk);
   if (!list.length) return;
+  const closed = closedReason(list[0].u);
+  if (closed) { toast(`${closed} You can exit then, or set stop-losses and targets now.`, { kind: 'warn' }); return; }
   let est = 0, priced = true;
   for (const p of list) { const i = priceInfo(p.u, p.K, p.c, p.exp, p.expTs); if (i) est += (i.v - p.e) * p.q - (p.fee || 0); else priced = false; }
   const ok = await dialog({
@@ -367,8 +372,7 @@ async function exitAllFlow(dk) {
     confirm: `Exit ${list.length} position${list.length > 1 ? 's' : ''}`, tone: 'danger-solid', focus: 'cancel',
   });
   if (!ok) return;
-  const n = exitMany(dk, list.map(p => p.id));
-  toast(n === list.length ? `Closed ${n} position${n > 1 ? 's' : ''}.` : `Closed ${n} of ${list.length}. Others had no price yet or have expired and are being settled.`, { kind: n ? 'success' : 'warn' });
+  exitPositions(dk, list.map(p => p.id));
 }
 
 async function cancelAllFlow(dk) {
@@ -383,7 +387,6 @@ async function cancelAllFlow(dk) {
     if (!ok) return;
   }
   cancelOrders(dk, list.map(o => o.id));
-  toast(`Cancelled ${list.length} order${list.length > 1 ? 's' : ''}.`, { kind: 'info' });
 }
 
 export const workspaceDesk = () => curDesk();

@@ -69,7 +69,7 @@ def cross_origin_reason(headers: dict) -> Optional[str]:
 
 
 def body_limit(path: str) -> int:
-    return config.MAX_STATE_BYTES if path.startswith("/api/portfolio") else config.MAX_BODY_BYTES
+    return config.MAX_STATE_BYTES if path == "/api/import" else config.MAX_BODY_BYTES
 
 
 class Guard:

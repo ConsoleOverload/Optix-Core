@@ -2,25 +2,37 @@
 import { S, on, getPref, setPref, curDesk, emit } from './state.js';
 import { api, serverNow } from './api.js';
 import { deskMetrics, margin } from './pricing.js';
-import { pollActive, pollAux, prefetch, pollingPaused, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
-import { flushSaves, retrySaves, hasUnsaved, isLeaving, saveOnUnload, adopt, sync, showUnseenNotices, recordEquity } from './persist.js';
-import { resetDesk, setCosts, setStartCapital } from './trade.js';
+import { pollActive, pollAux, warm, pollingPaused, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
+import { adopt, sync, showUnseenNotices } from './persist.js';
+import { setDesk } from './trade.js';
+import { initWatchlist, renderWatchlist } from './watchlist.js';
 import { initPicker, setPickerLabel } from './picker.js';
 import { initTerminal, selectInstrument, renderTerminal, onChainData, tickTerminal, renderWorkspace, updateChart } from './terminal.js';
 import { updateTicket } from './ticket.js';
 import { renderNotices, renderChain } from './chain.js';
-import { renderPortfolio, updatePortfolio } from './portfolio.js';
-import { renderAnalytics, refreshAnalytics } from './analytics.js';
-import { renderJournal } from './journal.js';
-import { bindMenu, bindPopover, dialog, toast, setSound, soundEnabled } from './ui.js';
-import { $, $$, esc, icon, money, timeIn, ago, DESKS, expiryLong } from './util.js';
+import { bindMenu, bindPopover, dialog, toast, setSound, soundEnabled, unlockAudio } from './ui.js';
+import { $, $$, esc, icon, money, timeIn, ago, DESKS, expiryLong, setHtml } from './util.js';
 
-const TITLES = { terminal: 'Terminal', portfolio: 'Portfolio', analytics: 'Analytics', journal: 'Journal' };
-const VIEWS = { portfolio: renderPortfolio, analytics: renderAnalytics, journal: renderJournal };
+const TITLES = { terminal: 'Terminal', portfolio: 'Portfolio', analytics: 'Analytics', journal: 'Journal', account: 'Account' };
+// every view but the terminal is a module of its own, loaded when it is first opened (or when the page is idle)
+const LOAD = { portfolio: () => import('./portfolio.js'), analytics: () => import('./analytics.js'), journal: () => import('./journal.js'), account: () => import('./account.js') };
+const loaded = {};
+async function openView(view) {
+  const box = $(`#view-${view}`);
+  if (!loaded[view]) {
+    const wait = setTimeout(() => { if (!box.childElementCount) box.innerHTML = '<p class="faint" role="status">Loading…</p>'; }, 150);
+    try { loaded[view] = await LOAD[view](); }
+    catch { box.innerHTML = '<div class="empty"><h3>This page could not be loaded</h3><p>Check that the server is running, then reload.</p></div>'; return; }
+    finally { clearTimeout(wait); }
+  }
+  if (S.view === view) loaded[view].render();
+}
+/** Pass an event on to the view on screen, if it wants to know. */
+const tellView = what => { const m = loaded[S.view]; if (m && m[what]) m[what](); };
 let firstRoute = true;
 
 // ------------------------------------------------------------------ router
-function route() {
+async function route() {
   const r = (location.hash.match(/^#\/(\w+)/) || [])[1];
   const view = TITLES[r] ? r : 'terminal';
   const changed = view !== S.view;
@@ -29,14 +41,15 @@ function route() {
   $$('[data-route]').forEach(a => { if (a.dataset.route === view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   document.title = `${TITLES[view]} · Paper Desk`;
   if (view !== 'terminal' && !S.viewDesk) S.viewDesk = curDesk();
-  if (VIEWS[view]) VIEWS[view]();
+  const first = firstRoute;
+  firstRoute = false;
   if (view === 'terminal') { renderWorkspace(); updateTicket(); }
-  if (!firstRoute && changed) {
+  else await openView(view);
+  if (!first && changed && S.view === view) {
     const h = document.querySelector(`#view-${view} h1`);
     if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
     window.scrollTo({ top: 0 });
   }
-  firstRoute = false;
 }
 
 // ------------------------------------------------------------------ top bar
@@ -51,8 +64,7 @@ function toggleTheme() {
   setPref('theme', t);
   applyTheme(t);
   updateChart(true);
-  if (S.view === 'portfolio') renderPortfolio();
-  if (S.view === 'analytics') renderAnalytics();
+  if (S.view === 'portfolio' || S.view === 'analytics') tellView('render');      // their charts take colours from the theme
   updateTicket();
 }
 function renderSound() {
@@ -79,10 +91,11 @@ function renderFeedPop() {
     model: 'Black-Scholes prices anchored to a live spot price. These are estimates, not exchange quotes.',
     stale: 'The feed is not refreshing. Values shown are the last good data.',
     loading: 'Loading market data…', error: 'No market data could be loaded.',
+    replay: S.replay ? `${esc(S.replay.about)}. This is a past session, for practice.` : '',
   };
   const prov = S.health && S.health.providers ? S.health.providers.map(p =>
     `<span class="badge ${p.available && !p.fails ? 'live' : p.available ? 'stale' : 'error'}" title="${esc(p.last_error || 'Responding normally')}">${esc(p.name)}: ${p.available && !p.fails ? 'no recent errors' : p.available ? 'retrying' : 'paused after errors'}</span>`).join('') : '<span class="faint">Checking providers…</span>';
-  pop.innerHTML = `<h3><span class="dot ${st.state}"></span>${esc(S.und)} · ${esc(st.label)}</h3>
+  setHtml(pop, `<h3><span class="dot ${st.state}"></span>${esc(S.und)} · ${esc(st.label)}</h3>
     <p class="pop-note mt-0">${STATE_TEXT[st.state]}</p>
     ${ch ? `<dl class="kv mt-s">
       <dt>Source</dt><dd>${esc(ch.source)}</dd>
@@ -92,30 +105,25 @@ function renderFeedPop() {
       <dt>Implied vol</dt><dd>${esc(ch.methods ? ch.methods.iv : '')}</dd>
       <dt>Greeks</dt><dd>${esc(ch.methods ? ch.methods.greeks : '')}</dd>
       <dt>Session</dt><dd>${esc(ch.session ? ch.session.label : '')}${ch.session && ch.session.next_ts ? ` · ${ch.session.state === 'open' ? 'closes' : 'opens'} ${esc(expiryLong(ch.session.next_ts, dk))}` : ''}</dd>
-      <dt>Refresh</dt><dd>Polled every ${POLL_ACTIVE_MS / 1000} s (server cache up to 8 s). Not a tick-by-tick stream.</dd>
+      <dt>Refresh</dt><dd>${S.replay ? 'Follows the clock of the session' : `Polled every ${POLL_ACTIVE_MS / 1000} s (server cache up to 8 s). Not a tick-by-tick stream`}.</dd>
     </dl>${st.err ? `<p class="pop-note neg">Last refresh failed: ${esc(st.err.msg)}</p>` : ''}` : ''}
     <div class="provider-list" aria-label="Data providers">${prov}</div>
-    <p class="pop-note">Public, no-key feeds: NSE, Yahoo Finance, Bybit, Deribit, Delta India and Binance. Providers that fail are paused briefly and retried.</p>`;
+    <p class="pop-note">Public, no-key feeds: NSE, Yahoo Finance, Bybit, Deribit, Delta India and Binance. Providers that fail are paused briefly and retried.</p>`);
 }
 
 function updateWallet() {
   const dk = curDesk(), m = deskMetrics(dk);
-  $('#wallet').innerHTML = m ? `<small>${DESKS[dk].name} · available</small><b class="num">${money(m.available, dk)}</b>` : '';
-  $('#wallet').title = m ? `Buying power on the ${DESKS[dk].name}: cash ${money(m.cash, dk)} less estimated margin ${money(margin(S.pf[dk].pos), dk)}` : '';
+  setHtml($('#wallet'), m ? `<small>${S.replay ? 'Practice' : DESKS[dk].name} · available</small><b class="num">${money(m.available, dk)}</b>` : '');
+  $('#wallet').title = m ? `Show the breakdown. Buying power on the ${DESKS[dk].name}: cash ${money(m.cash, dk)} less estimated margin ${money(margin(S.pf[dk].pos), dk)}` : '';
 }
 
-function renderSaveState({ state, error }) {
+let savedAt = 0;
+function renderSaveState({ state }) {
   const el = $('#saveState');
-  if (state === 'error') {
-    el.className = 'save-state error';
-    el.innerHTML = `${icon('alert', 'ic-sm')}<span class="txt">Not saved</span><button type="button" class="btn btn-secondary btn-sm" id="saveRetry">Retry</button>`;
-    el.title = `Your latest changes have not reached the server: ${error}. Retrying automatically.`;
-    $('#saveRetry').addEventListener('click', () => retrySaves());
-  } else if (state === 'saving') {
-    el.className = 'save-state'; el.innerHTML = `<span class="txt">Saving…</span>`; el.title = '';
-  } else {
-    el.className = 'save-state'; el.innerHTML = `${icon('check', 'ic-sm')}<span class="txt">Saved</span>`; el.title = 'All changes saved to your account';
-  }
+  if (state === 'saving') { el.innerHTML = '<span class="txt">Saving…</span>'; el.title = ''; return; }
+  savedAt = Date.now();
+  el.innerHTML = `${icon('check', 'ic-sm')}<span class="txt">Saved</span>`;
+  el.title = `Everything is saved to your account (${new Date(savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
 }
 
 function renderAccount() {
@@ -126,25 +134,30 @@ function renderAccount() {
   $('#acctMenu').innerHTML = `
     <div class="menu-head"><b>${esc(u.display_name)}</b><span>${esc(u.username)}${u.is_guest ? ' · <span class="badge brass">Demo</span>' : ''}</span></div>
     ${u.is_guest ? `<button type="button" role="menuitem" data-act="upgrade">${icon('save')}Save demo as an account…</button>` : ''}
+    <button type="button" role="menuitem" data-act="account">${icon('user')}Account and security</button>
+    <button type="button" role="menuitem" data-act="rules">${icon('shield')}Risk rules…</button>
     <button type="button" role="menuitem" data-act="capital">${icon('wallet')}Starting capital…</button>
     <button type="button" role="menuitem" data-act="theme" class="phone-only">${icon('moon')}Switch light or dark</button>
     <button type="button" role="menuitem" data-act="sound" class="phone-only">${icon('sound')}Sound on or off</button>
     <button type="button" role="menuitem" data-act="costs">${icon('sliders')}Trading charges…</button>
     <button type="button" role="menuitem" data-act="reset" class="danger">${icon('reset')}Reset a desk…</button>
     <div class="sep" role="separator"></div>
+    <button type="button" role="menuitem" data-act="keys">${icon('info')}Keyboard shortcuts</button>
     <button type="button" role="menuitem" data-act="logout">${icon('logout')}Sign out</button>`;
 }
 
 async function accountAction(act) {
   if (act === 'logout') {
-    await flushSaves().catch(() => {});
-    if (hasUnsaved() && !(await dialog({
-      title: 'Sign out without saving?',
-      body: '<p>Your latest changes have not reached the server, and signing out now would lose them.</p>',
-      confirm: 'Sign out anyway', cancel: 'Stay signed in', tone: 'danger', focus: 'cancel', returnFocus: $('#acctBtn'),
+    if (S.user.is_guest && !(await dialog({
+      title: 'Leave this demo?',
+      body: '<p>A demo has no password, so <b>you cannot get back into it</b> after signing out, and it will be deleted later. Save it as an account first if you want to keep it.</p>',
+      confirm: 'Sign out anyway', cancel: 'Stay', tone: 'danger', focus: 'cancel', returnFocus: $('#acctBtn'),
     }))) return;
     try { await api('POST', '/api/auth/logout'); } finally { location.href = '/login'; }
   } else if (act === 'upgrade') upgradeFlow();
+  else if (act === 'account') location.hash = '#/account';
+  else if (act === 'rules') rulesFlow();
+  else if (act === 'keys') keysHelp();
   else if (act === 'capital') capitalFlow();
   else if (act === 'costs') costsFlow();
   else if (act === 'theme') toggleTheme();
@@ -152,11 +165,13 @@ async function accountAction(act) {
   else if (act === 'reset') resetFlow();
 }
 
-function upgradeFlow() {
+export function upgradeFlow() {
+  let code = null;
   dialog({
     title: 'Save your demo account',
     body: `<p>Choose a username and password to keep this demo's balances, positions and journal. You can then sign in from any browser that can reach this Paper Desk server.</p>
       <label class="field mt">Username or email<input class="input" name="username" autocomplete="username" required minlength="3" maxlength="64"></label>
+      <label class="field">Display name (optional)<input class="input" name="display_name" autocomplete="name" maxlength="40"></label>
       <label class="field">Password<input class="input" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="256">
         <span class="field-hint">At least 8 characters.</span></label>`,
     confirm: 'Save account', focus: 'first', returnFocus: $('#acctBtn'),
@@ -164,10 +179,13 @@ function upgradeFlow() {
       const username = String(fd.get('username') || '').trim(), password = String(fd.get('password') || '');
       if (username.length < 3) throw new Error('Enter a username of at least 3 characters.');
       if (password.length < 8) throw new Error('The password must be at least 8 characters.');
-      const d = await api('POST', '/api/auth/upgrade', { username, password });
-      S.user = d.user; renderAccount();
-      toast('Account saved. Sign in with it next time.', { kind: 'success' });
+      const d = await api('POST', '/api/auth/upgrade', { username, password, display_name: String(fd.get('display_name') || '').trim() });
+      S.user = d.user; code = d.recovery_code; renderAccount();
     },
+  }).then(async ok => {
+    if (!ok || !code) return;
+    await (await LOAD.account()).showRecovery(code);
+    if (S.view === 'account') tellView('render');
   });
 }
 
@@ -196,7 +214,7 @@ function capitalFlow() {
       if (v > 1e12) throw new Error('That amount is too large.');
       const diff = v - S.pf[d].start;
       if (S.pf[d].cash + diff < 0) throw new Error(`That would make the ${DESKS[d].name}'s cash negative.`);
-      setStartCapital(d, v);
+      await setDesk(d, { start: v });
       toast(`${DESKS[d].name} starting capital set to ${money(v, d)} (cash ${diff >= 0 ? '+' : '−'}${money(Math.abs(diff), d)}).`, { kind: 'success' });
     },
   });
@@ -216,8 +234,49 @@ function costsFlow() {
         <dt>Settlement</dt><dd>${p(GL.delivery.BTC)} for BTC and ETH, ${p(GL.delivery_other)} for others, if in the money; none on daily options</dd><dt>Perpetuals</dt><dd>${p(GL.perp_taker)} of value (limit orders ${p(GL.perp_maker)})</dd></dl>
       <p class="faint mt-s">Typical retail rates: Zerodha for India, Bybit for crypto (also applied to gold), checked December 2026. Options nobody is quoting also fill ${p(slip)} worse than the model price.</p>`,
     confirm: 'Save', returnFocus: $('#acctBtn'),
-    onSubmit: async fd => { for (const d of ['IN', 'GL']) if ((S.pf[d].costs !== false) !== fd.has(d)) setCosts(d, fd.has(d)); },
+    onSubmit: async fd => { for (const d of ['IN', 'GL']) if ((S.pf[d].costs !== false) !== fd.has(d)) await setDesk(d, { costs: fd.has(d) }); },
   });
+}
+
+function rulesFlow() {
+  const row = d => { const l = S.pf[d].limits || {}; return `<h3 class="eyebrow mt">${DESKS[d].name}</h3><div class="bracket">
+      <label class="field">Most to lose on one trade<input class="input num" name="${d}trade" type="number" min="0" step="any" inputmode="decimal" value="${esc(l.trade)}" placeholder="No limit"></label>
+      <label class="field">Stop for the day after losing<input class="input num" name="${d}day" type="number" min="0" step="any" inputmode="decimal" value="${esc(l.day)}" placeholder="No limit"></label></div>`; };
+  dialog({
+    title: 'Risk rules',
+    body: `<p>Your own limits. The server refuses a new trade that breaks one. You can always exit, and change the rules here.</p>${row('IN')}${row('GL')}
+      <p class="faint mt-s">The daily limit counts trades closed today plus open positions. Leave a box empty for no limit.</p>`,
+    confirm: 'Save rules', focus: 'first', returnFocus: $('#acctBtn'),
+    onSubmit: async fd => {
+      for (const d of ['IN', 'GL']) {
+        const v = k => { const t = String(fd.get(d + k) || '').trim(); if (t && !(+t > 0)) throw new Error('Enter amounts greater than zero, or leave the box empty.'); return t ? +t : null; };
+        const limits = { trade: v('trade'), day: v('day') }, old = S.pf[d].limits || {};
+        if (limits.trade !== (old.trade ?? null) || limits.day !== (old.day ?? null)) await setDesk(d, { limits });
+      }
+      toast('Risk rules saved.', { kind: 'success' });
+    },
+  });
+}
+
+function keysHelp() {
+  const k = (keys, what) => `<dt>${keys.map(x => `<span class="kbd">${x}</span>`).join(' ')}</dt><dd>${what}</dd>`;
+  dialog({ title: 'Keyboard shortcuts', cancel: '', confirm: 'Close', body: `<dl class="kv">${k(['/'], 'Search instruments (also Ctrl K)')}${k(['1', '2', '3', '4'], 'Terminal, Portfolio, Analytics, Journal')}
+    ${k(['A'], 'New alert')}${k(['D'], 'Switch between the INR and USD desks')}${k(['?'], 'This list')}${k(['←', '→'], 'Read a chart, or move between tabs and expiries')}${k(['Esc'], 'Close a menu or dialog')}</dl>` });
+}
+function shortcuts(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]') || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+  const view = { 1: 'terminal', 2: 'portfolio', 3: 'analytics', 4: 'journal' }[e.key];
+  if (view) location.hash = '#/' + view;
+  else if (e.key === '?') keysHelp();
+  else if (S.view === 'terminal' && e.key.toLowerCase() === 'a') { e.preventDefault(); $('#mAlert').click(); }
+  else if (S.view === 'terminal' && e.key.toLowerCase() === 'd') $('#mDesk').click();
+}
+
+function walletPop() {
+  const dk = curDesk(), m = deskMetrics(dk), lim = S.pf[dk].limits || {};
+  $('#walletPop').innerHTML = `<h3>${DESKS[dk].name}</h3><dl class="kv"><dt>Cash</dt><dd>${money(m.cash, dk)}</dd><dt>Margin in use</dt><dd>${money(m.margin, dk)}</dd>
+    <dt>Available</dt><dd><b>${money(m.available, dk)}</b></dd><dt>Open P&amp;L</dt><dd>${money(m.upl, dk, { sign: true })}</dd><dt>Equity</dt><dd>${money(m.eq, dk)}</dd>
+    ${lim.day ? `<dt>Daily limit</dt><dd>${money(lim.day, dk)}</dd>` : ''}</dl><p class="pop-note">Resting limit orders do not set funds aside; they are checked when they fill.</p>`;
 }
 
 function resetFlow() {
@@ -229,7 +288,7 @@ function resetFlow() {
     confirm: 'Reset desk', tone: 'danger-solid', focus: 'cancel', returnFocus: $('#acctBtn'),
     onSubmit: async fd => {
       const d = String(fd.get('desk'));
-      resetDesk(d);
+      await setDesk(d, { reset: true });
       toast(`${DESKS[d].name} reset to ${money(S.pf[d].start, d)}.`, { kind: 'info' });
     },
   });
@@ -240,7 +299,7 @@ async function boot() {
   applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
   renderSound();
   let me, ins, pf;
-  prefetch(getPref('und') || 'NIFTY');
+  warm(getPref('und') || 'NIFTY');
   try {
     [me, ins, pf] = await Promise.all([api('GET', '/api/auth/me'), api('GET', '/api/instruments'), api('GET', '/api/portfolio')]);
   } catch (e) {
@@ -253,6 +312,7 @@ async function boot() {
   S.user = me.user;
   S.instruments = ins.instruments;
   S.costs = ins.costs;
+  S.features = ins.features || {};
   ins.instruments.forEach(i => { S.inst[i.sym] = i; });
   adopt('IN', pf.portfolios.IN);
   adopt('GL', pf.portfolios.GL);
@@ -263,10 +323,13 @@ async function boot() {
   renderAccount();
   bindMenu($('#acctBtn'), $('#acctMenu'));
   $('#acctMenu').addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b) accountAction(b.dataset.act); });
+  bindPopover($('#wallet'), $('#walletPop'), { onOpen: walletPop });
   bindPopover($('#feedBtn'), $('#feedPop'), { onOpen: () => { renderFeedPop(); loadHealth().then(() => { if (!$('#feedPop').hidden) renderFeedPop(); }); } });
   $('#themeBtn').addEventListener('click', toggleTheme);
   $('#soundBtn').addEventListener('click', () => { setSound(!soundEnabled()); renderSound(); });
 
+  unlockAudio();
+  initWatchlist(selectInstrument);
   initPicker(selectInstrument);
   initTerminal();
   setPickerLabel();
@@ -282,18 +345,18 @@ async function boot() {
   on('chain', d => {
     if (d.sym === S.und) onChainData();
     updateFeedPill();
-    if (S.view === 'portfolio') updatePortfolio();
+    tellView('update');
   });
   on('chain-same', () => { updateFeedPill(); if (S.basket.length) updateTicket(); });
   on('chain-error', () => { renderNotices(); renderChain(); updateFeedPill(); });
-  on('aux', () => { updateTicket(); if (S.view === 'portfolio') updatePortfolio(); });
+  on('aux', () => { updateTicket(); tellView('update'); });
   on('portfolio', () => {
     renderWorkspace(); updateTicket(); updateWallet();
-    if (S.view === 'portfolio') renderPortfolio();
-    if (S.view === 'analytics') refreshAnalytics();
-    if (S.view === 'journal') renderJournal();
+    tellView('refresh');
   });
-  on('instrument', () => { S.viewDesk = curDesk(); updateWallet(); updateFeedPill(); });
+  on('equity', () => tellView('renderEquity'));
+  on('watchlist', renderWatchlist);
+  on('instrument', () => { renderWatchlist(); S.viewDesk = curDesk(); updateWallet(); updateFeedPill(); });
   on('save-status', renderSaveState);
   renderSaveState({ state: 'saved' });
 
@@ -304,12 +367,13 @@ async function boot() {
 
   pollActive();
   pollAux();
+  document.addEventListener('keydown', shortcuts);
   setInterval(() => { if (!pollingPaused()) pollActive(); }, POLL_ACTIVE_MS);
   setInterval(() => { if (!pollingPaused()) pollAux(); }, POLL_AUX_MS);
   let beat = 0;
   setInterval(() => { if (!document.hidden || ++beat % 4 === 0) sync(); }, 4000);   // every 16 s in the background, for notifications
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) { sync(); pollActive(); pollAux(); } else if (!isLeaving()) flushSaves();
+    if (!document.hidden) { sync(); pollActive(); pollAux(); }
   });
   setInterval(() => {
     if (document.hidden) return;
@@ -317,13 +381,14 @@ async function boot() {
     updateFeedPill();
     updateWallet();
     if (!$('#feedPop').hidden) renderFeedPop();
-    if (S.view === 'portfolio') updatePortfolio();
+    tellView('update');
   }, 1000);
-  setTimeout(() => ['IN', 'GL'].forEach(dk => recordEquity(dk)), 12000);
-  setInterval(() => { if (!pollingPaused()) ['IN', 'GL'].forEach(dk => recordEquity(dk)); }, 60000);
-  window.addEventListener('pagehide', saveOnUnload);
   window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });   // back/forward cache
   emit('ready');
+  if (me.practice) import('./replay.js').then(m => m.offerResume(me.practice));
+  // the other views load once the page is at rest, so they open at once
+  const idle = window.requestIdleCallback || (f => setTimeout(f, 1500));
+  setTimeout(() => idle(() => Promise.all(Object.entries(LOAD).map(([k, f]) => f().then(m => { loaded[k] = m; }))).catch(() => {})), 1500);
 }
 
 boot();

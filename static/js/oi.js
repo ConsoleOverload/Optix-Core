@@ -29,8 +29,12 @@ let lastArgs = null;
 export function renderOi(ch, rows) {
   lastArgs = [ch, rows];
   const box = $('#oiView'), dk = curDesk();
-  const key = ch ? JSON.stringify([ch.sym, ch.expiry, ch.spot, ch.oi, show, box.clientWidth, rows.map(r => [r.k, r.C.oi, r.P.oi, r.C.oi_chg, r.P.oi_chg])]) : 'none' + S.und;
-  if (key === drawn) return;                     // unchanged: keep the reader's hover and focus
+  const key = ch ? JSON.stringify([ch.sym, ch.venue, ch.expiry, ch.spot, ch.oi, show, box.clientWidth, rows.map(r => [r.k, r.C.oi, r.P.oi, r.C.oi_chg, r.P.oi_chg])]) : 'none' + S.und;
+  if (key === drawn) {
+    const t = $('#oiAsOf');
+    if (t && ch) t.textContent = timeIn(ch.data_time || ch.server_time, dk, true);
+    return;
+  }                     // unchanged: keep the reader's hover and focus
   drawn = key;
   if (!ch || !ch.oi) {
     box.innerHTML = `<div class="empty"><h3>${ch ? 'No open interest for this chain' : 'Loading open interest…'}</h3>${!ch ? ''
@@ -55,7 +59,7 @@ export function renderOi(ch, rows) {
       ${hasChg ? `<div class="seg" role="group" aria-label="Open interest shown"><button type="button" data-oi="total" aria-pressed="${!change}">Total</button><button type="button" data-oi="change" aria-pressed="${change}">Day change</button></div>` : ''}</div>
     <div class="chart-box" id="oiChart" aria-describedby="oiRead"></div>
     <div class="chart-readout" id="oiRead">Touch, hover or use the arrow keys on the chart to read values.</div>
-    <p class="oi-note">Ratio, max pain and totals cover all ${o.strikes} listed strikes of this expiry; the chart shows the ${rows.length} nearest. Open interest is in contracts, from ${esc(ch.venue || 'the exchange')}, as of ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}. These are common reference points, not forecasts.</p>`;
+    <p class="oi-note">Ratio, max pain and totals cover all ${o.strikes} listed strikes of this expiry; the chart shows the ${rows.length} nearest. Open interest is in contracts, from ${esc(ch.venue || 'the exchange')}, as of <span id="oiAsOf">${esc(timeIn(ch.data_time || ch.server_time, dk, true))}</span>. These are common reference points, not forecasts.</p>`;
   const ks = rows.map(r => r.k), f = change ? 'oi_chg' : 'oi';
   pairedColumnChart($('#oiChart'), {
     cols: rows.map(r => ({ label: strike(r.k), a: r.C[f], b: r.P[f] })),

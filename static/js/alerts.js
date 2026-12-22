@@ -1,14 +1,12 @@
 // Alerts: watched by the server, so they also trigger while the app is closed. Shown as a tab of the
 // workspace; each alert fires once.
-import { S, curDesk, emit } from './state.js';
+import { S, curDesk } from './state.js';
 import { serverNow } from './api.js';
 import { deskMetrics, getChain } from './pricing.js';
-import { save } from './persist.js';
-import { nextId } from './trade.js';
+import { addAlert, deleteAlert } from './trade.js';
 import { toast } from './ui.js';
 import { $, esc, icon, money, px, DESKS } from './util.js';
 
-const MAX = 50;
 let kind = 'spot';
 
 const nearest = u => (S.expiries[u] || []).find(e => e.ts > serverNow());
@@ -38,20 +36,18 @@ export function alertsPanel(dk) {
       : `<div class="empty"><h3>No alerts on the ${DESKS[dk].name}</h3><p>The server checks alerts every few seconds, even while the app is closed${dk === 'IN' ? '. NSE and BSE alerts are checked in market hours' : ''}.</p></div>`}`;
 }
 
-function add(dk) {
+async function add(dk) {
   const el = $('#alLevel'), level = parseFloat(el.value), u = S.und, now = current(kind, u, dk);
   const bad = t => { el.setAttribute('aria-invalid', 'true'); el.focus(); toast(t, { kind: 'warn' }); };
   if (!Number.isFinite(level) || (kind !== 'upl' && level <= 0)) return bad('Enter the level to watch for.');
   if (now == null) return toast(kind === 'upl' ? 'Open a position before adding a P&L alert.' : 'The current value is still loading. Try again in a moment.', { kind: 'warn' });
   if (level === now) return bad('That is the current value. Enter a level above or below it.');
-  const s = S.pf[dk];
-  if ((s.alerts ||= []).length >= MAX) return toast(`You can have up to ${MAX} alerts on a desk. Delete one first.`, { kind: 'warn' });
-  const a = { id: nextId(dk), kind, op: level > now ? 'ge' : 'le', level, t: serverNow() };
+  const a = { kind, op: level > now ? 'ge' : 'le', level };
   if (kind !== 'upl') a.u = u;
-  s.alerts.push(a);
-  save(dk);
-  emit('portfolio', { desk: dk });
-  toast(`Alert set: ${label(a)} ${a.op === 'ge' ? 'rises to' : 'falls to'} ${show(kind, level, dk)}.`, { kind: 'success' });
+  try {
+    await addAlert(dk, a);
+    toast(`Alert set: ${label(a)} ${a.op === 'ge' ? 'rises to' : 'falls to'} ${show(kind, level, dk)}.`, { kind: 'success' });
+  } catch (e) { toast(e.message, { kind: 'warn' }); }
 }
 
 /** Events for the workspace panel that hosts the tab. */
@@ -62,10 +58,7 @@ export function bindAlerts(root, rerender) {
     const b = e.target.closest('button');
     if (!b) return;
     if (b.dataset.alDel) {
-      const dk = curDesk();
-      S.pf[dk].alerts = S.pf[dk].alerts.filter(a => a.id !== +b.dataset.alDel);
-      save(dk);
-      emit('portfolio', { desk: dk });
+      deleteAlert(curDesk(), +b.dataset.alDel).catch(e => toast(e.message, { kind: 'warn' }));
     } else if (b.id === 'alNotify') Notification.requestPermission().then(rerender);
   });
 }

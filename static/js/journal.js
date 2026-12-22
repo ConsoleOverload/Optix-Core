@@ -1,10 +1,9 @@
 // Journal view: every closed, stopped, targeted and expiry-settled trade, with filters and export.
 import { S } from './state.js';
-import { save } from './persist.js';
-import { clearJournal } from './trade.js';
+import { clearJournal, setNote } from './trade.js';
 import { dialog, toast } from './ui.js';
 import { openReview } from './coach.js';
-import { $, esc, icon, money, px, qty, tone, contract, shortDate, duration, localDateTime, DESKS, cpLabel, strike, safeCell, toCsv } from './util.js';
+import { $, esc, icon, money, px, qty, tone, contract, shortDate, duration, localDateTime, DESKS, cpLabel, strike, safeCell, toCsv, keepFocus } from './util.js';
 
 export const KIND_NAMES = {
   manual: 'Manual exit', exit_all: 'Exit all', stop: 'Stop-loss', target: 'Target',
@@ -51,7 +50,15 @@ function filtered(dk) {
   return out;
 }
 
-export function renderJournal() {
+/** After a change elsewhere. A note being typed is never interrupted: the table catches up afterwards. */
+export function refreshJournal() {
+  const a = document.activeElement;
+  if (a && a.dataset && a.dataset.jnote) { stale = true; return; }
+  renderJournal();
+}
+let stale = false;
+export function renderJournal() { stale = false; keepFocus($('#view-journal'), draw); }
+function draw() {
   const root = $('#view-journal'), dk = S.viewDesk, all = S.pf[dk].journal;
   const unds = [...new Set(all.map(x => x.u))].sort();
   if (F.u && !unds.includes(F.u)) F.u = '';
@@ -83,7 +90,9 @@ export function renderJournal() {
   form.addEventListener('change', sync);
   form.addEventListener('submit', e => e.preventDefault());
   form.addEventListener('reset', () => setTimeout(() => { for (const k of Object.keys(F)) F[k] = ''; limit = 100; renderJournal(); }, 0));
-  if (!bound) { root.addEventListener('click', onClick); root.addEventListener('change', onNote); bound = true; }
+  if (!bound) { root.addEventListener('click', onClick); root.addEventListener('change', onNote);
+    root.addEventListener('focusout', e => { if (stale && e.target.dataset.jnote) setTimeout(() => { if (S.view === 'journal') refreshJournal(); }, 0); });
+    bound = true; }
   renderRows();
 }
 
@@ -151,9 +160,8 @@ function onNote(e) {
   if (!el.dataset.jnote) return;
   const dk = S.viewDesk, x = S.pf[dk].journal[+el.dataset.jnote];
   if (!x) return;
-  x.note = el.value.slice(0, 200);
-  save(dk);
-  toast('Note saved.', { kind: 'success', timeout: 2000 });
+  const note = el.value.slice(0, 200).trim();
+  if (note !== (x.note || '')) setNote(dk, x, note).catch(err => toast('Note not saved: ' + err.message, { kind: 'warn' }));      // the top bar shows Saving / Saved
 }
 
 async function clearFlow(dk) {
@@ -165,9 +173,8 @@ async function clearFlow(dk) {
     confirm: `Delete ${n} entr${n === 1 ? 'y' : 'ies'}`, tone: 'danger-solid', focus: 'cancel',
   });
   if (!ok) return;
-  clearJournal(dk);
+  try { await clearJournal(dk); toast('Journal cleared.', { kind: 'info' }); } catch (e) { toast(e.message, { kind: 'warn' }); }
   renderJournal();
-  toast('Journal cleared.', { kind: 'info' });
 }
 
 // ------------------------------------------------------------------ export (xlsx, falling back to csv)
@@ -221,3 +228,6 @@ async function exportRows(dk, list) {
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   toast(`Exported ${rows.length} trade${rows.length === 1 ? '' : 's'} matching your filters as ${name.endsWith('.csv') ? 'CSV (the Excel exporter could not load)' : 'an Excel file'}.`, { kind: 'success' });
 }
+
+// what main.js calls on the view on screen
+export { renderJournal as render, refreshJournal as refresh };

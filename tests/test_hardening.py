@@ -5,17 +5,14 @@ Run:  py -m unittest discover -s tests -v
 import asyncio
 import datetime as dt
 import json
-import os
 import sqlite3
-import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ.setdefault("PAPERDESK_DB", str(Path(tempfile.mkdtemp()) / "test.db"))
+from tests.support import put, stored  # first: sets up the test database
 
 import server  # noqa: E402
 from app import auth, config, db, expiry, market, net, portfolio  # noqa: E402
@@ -115,7 +112,7 @@ class RequestGuard(Base):
         entry = {"id": 123456, "u": "BAJAJ-AUTO", "K": 123456.78, "c": "C", "q": -1234.5678, "e": 1234.5678, "x": 1234.5678,
                  "pl": -1234567.891234, "t0": 1797959305882, "t1": 1797959305882, "n": "n" * 130, "exp": "2026-12-29",
                  "expLabel": "29 Dec 26", "kind": "exit_all", "note": "y" * 150}
-        size = len(json.dumps({"journal": [entry] * portfolio.MAX_JOURNAL, "equity": [
+        size = len(json.dumps({"journal": [entry] * 5000, "equity": [
             {"t": 1797959305882, "eq": 1234567.89, "real": 1234567.89, "upl": 1234567.89}] * portfolio.MAX_EQUITY}))
         self.assertLess(size, config.MAX_STATE_BYTES)
 
@@ -181,13 +178,13 @@ class Accounts(Base):
 
     def test_duplicate_username_is_409_even_in_a_race(self):
         with mock.patch.object(auth, "ITER", 1):
-            auth.signup("racer", "password-1")
+            auth.signup("racer", "plum-orbit-1")
             guest = auth.create_guest()
-            for fn in (lambda: auth.signup("RACER", "password-2"), lambda: auth.upgrade_guest(guest["id"], "racer", "password-2")):
+            for fn in (lambda: auth.signup("RACER", "plum-orbit-2"), lambda: auth.upgrade_guest(guest["id"], "racer", "plum-orbit-2")):
                 with self.assertRaises(auth.AuthError) as cm:
                     fn()
                 self.assertEqual(cm.exception.status, 409)
-            self.assertEqual(auth.login("racer", "password-1", "ip")["username"], "racer")
+            self.assertEqual(auth.login("racer", "plum-orbit-1", "ip")["username"], "racer")
 
     def test_guest_name_collision_is_retried(self):
         taken = auth.create_guest()["username"].split("_")[1]
@@ -269,17 +266,14 @@ class StateValidation(Base):
     def test_database_refuses_non_json_numbers(self):
         uid = auth.create_guest()["id"]
         with self.assertRaises(ValueError):
-            db.put_portfolio(uid, "IN", {"cash": float("nan")})
-        self.assertIsNone(db.get_portfolio(uid, "IN"))
+            portfolio._store(uid, "IN", {**portfolio.fresh_state("IN"), "cash": float("nan")}, None)
+        self.assertIsNone(stored(uid, "IN"))
 
-    def test_api_round_trip(self):
+    def test_a_desk_cannot_be_written_directly(self):
         _, h, _ = post("/api/auth/guest", {})
         cookie = {"cookie": h["set-cookie"].split(";")[0]}
-        call("GET", "/api/portfolio", {**HOST, **cookie})
-        s, _, d = post("/api/portfolio/IN", desk_state(pos=[position()]), headers=cookie, method="PUT")
-        self.assertEqual((s, d["state"]["rev"], len(d["state"]["pos"])), (200, 1, 1))
-        s, _, _ = post("/api/portfolio/IN", desk_state(rev=1, cash=float("nan")), headers=cookie, method="PUT")
-        self.assertEqual(s, 422)
+        for method in ("PUT", "POST", "PATCH"):
+            self.assertIn(call(method, "/api/portfolio/IN", {**SAME, **cookie}, b"{}")[0], (404, 405))
 
 
 class ExpiryCodes(unittest.TestCase):
@@ -325,8 +319,7 @@ class SettlementReliability(Base):
     def _expired_desk(self):
         uid = auth.create_guest()["id"]
         code = (dt.date.today() - dt.timedelta(days=3)).isoformat()
-        st = portfolio.validate("GL", {**portfolio.fresh_state("GL"), "pos": [position(u="SOL", K=50, q=1, exp=code)]})
-        db.put_portfolio(uid, "GL", st, portfolio.next_expiry("GL", st))
+        put(uid, "GL", pos=[position(u="SOL", K=50, q=1, exp=code)])
         return uid
 
     def test_slow_price_lookup_blocks_nobody(self):
@@ -353,7 +346,7 @@ class SettlementReliability(Base):
             release.set()
             t.join(5)
         self.assertTrue(free)
-        st = db.get_portfolio(uid, "GL")
+        st = stored(uid, "GL")
         self.assertEqual((st["pos"], st["journal"][0]["x"]), ([], 10.0))
 
     def test_concurrent_loads_settle_once(self):
@@ -362,32 +355,81 @@ class SettlementReliability(Base):
             ts = [threading.Thread(target=portfolio.load, args=(uid, "GL")) for _ in range(8)]
             [t.start() for t in ts]
             [t.join() for t in ts]
-        st = db.get_portfolio(uid, "GL")
+        st = stored(uid, "GL")
         self.assertEqual((len(st["journal"]), st["cash"]), (1, 10_010.0))
 
     def test_background_pass_only_opens_desks_that_are_due(self):
         with db.tx() as c:
             c.execute("DELETE FROM portfolios")
         due, later = self._expired_desk(), auth.create_guest()["id"]
-        portfolio.save(later, "IN", desk_state(pos=[position()]))
-        old = auth.create_guest()["id"]
-        db.put_portfolio(old, "IN", portfolio.fresh_state("IN"))       # as an older version stored it
-        self.assertEqual({u for u, _ in db.portfolios_due(expiry.now_ms())}, {due, old})
+        put(later, "IN", pos=[position()])
+        self.assertEqual({u for u, _ in db.portfolios_due(expiry.now_ms())}, {due})
         with mock.patch.object(market, "settlement_price", return_value=(60.0, "test")):
             self.assertEqual(portfolio.settle_all(), 1)
         self.assertEqual(db.portfolios_due(expiry.now_ms()), [])
 
-    def test_old_database_is_upgraded_in_place(self):
+    def _old_database(self, desks):
+        """A database as the version of December 2026 left it: everything about a desk in one JSON text."""
         path = Path(tempfile.mkdtemp()) / "old.db"
         c = sqlite3.connect(path)
-        c.execute("CREATE TABLE portfolios (user_id INTEGER, desk TEXT, state_json TEXT, updated_at INTEGER, PRIMARY KEY (user_id, desk))")
-        c.execute("INSERT INTO portfolios VALUES (1, 'IN', '{\"cash\": 7}', 0)")
+        c.executescript("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL, "
+                        "pw_hash TEXT, pw_salt TEXT, is_guest INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);"
+                        "CREATE TABLE portfolios (user_id INTEGER, desk TEXT, state_json TEXT, updated_at INTEGER, PRIMARY KEY (user_id, desk));"
+                        "INSERT INTO users(id, username, display_name, created_at) VALUES (1, 'ann', 'Ann', 5), (2, 'bob', 'Bob', 5);")
+        c.executemany("INSERT INTO portfolios VALUES (?,?,?,0)", [(u, d, json.dumps(st)) for u, d, st in desks])
         c.commit()
         c.close()
-        with mock.patch.object(config, "DB_PATH", path), mock.patch.object(db, "_ready", False):
-            db.init()
-            self.assertEqual(db.get_portfolio(1, "IN"), {"cash": 7})
-            self.assertEqual(db.portfolios_due(0), [(1, "IN")])
+        return path
+
+    def _with(self, path):
+        for p in (mock.patch.object(config, "DB_PATH", path), mock.patch.object(db, "_ready", False)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(db.close)
+        db.init()
+
+    def test_old_database_is_upgraded_in_place(self):
+        trades = [{"id": i, "u": "NIFTY", "c": "C", "K": 25000, "q": 65, "e": 1, "x": 2, "pl": i / 4, "t0": i, "t1": 1000 + i, "n": "₹"} for i in range(1, 5001)]
+        path = self._old_database([
+            (1, "IN", {"cash": 7, "start": 10, "rev": 41, "jv": 3, "ev": 2, "v": 3, "keys": ["k"], "imported": True, "pos": [position(sl=5)], "journal": trades,
+                       "equity": [{"t": 2, "eq": 1.5}, {"t": 1, "eq": 1}, {"t": 2, "eq": 1.25}]}),
+            (1, "GL", {"cash": 7}), (2, "IN", {"cash": 9, "pos": [position(), position(q="broken")], "journal": None}), (99, "IN", {"cash": 1})])
+        self._with(path)
+        st = stored(1, "IN")
+        self.assertEqual((st["cash"], st["rev"], st["jv"], st["ev"], st["jn"], st["en"], st["et"], st["keys"], st["imported"]), (7, 41, 3, 2, 5000, 2, 2, ["k"], True))
+        self.assertEqual([j["id"] for j in st["journal"]], list(range(1, 5001)))
+        self.assertEqual([e["eq"] for e in st["equity"]], [1, 1.25])
+        self.assertEqual((set(stored(1, "GL")), stored(1, "GL")["cash"]), (set(portfolio.fresh_state("GL")), 7))
+        self.assertEqual((stored(2, "IN")["cash"], len(stored(2, "IN")["pos"])), (9, 2))      # a damaged record is kept, not dropped
+        self.assertEqual([(u, d) for u, d, *_ in db.watched()], [(1, "IN")])                   # indexed for the background loops
+        self.assertEqual({(u, d) for u, d, _ in db.desks_with_positions()}, {(1, "IN"), (2, "IN")})
+        with db.tx() as c:
+            self.assertEqual((c.execute("PRAGMA user_version").fetchone()[0], c.execute("PRAGMA foreign_key_check").fetchall()), (1, []))
+        copy = sqlite3.connect(path.with_name("old-before-v1.db"))      # the original is still there
+        self.assertEqual(len(json.loads(copy.execute("SELECT state_json FROM portfolios WHERE user_id=1 AND desk='IN'").fetchone()[0])["journal"]), 5000)
+        copy.close()
+
+    def test_upgrade_happens_once_and_completely(self):
+        path = self._old_database([(1, "IN", {"cash": 7, "journal": [{"id": 1, "u": "NIFTY", "c": "C", "pl": 5, "t1": 9}]})])
+        with mock.patch.object(portfolio, "index", side_effect=RuntimeError("power cut")), self.assertRaises(RuntimeError):
+            self._with(path)
+        c = sqlite3.connect(path)      # nothing half done
+        self.assertEqual((json.loads(c.execute("SELECT state_json FROM portfolios").fetchone()[0])["cash"], c.execute("SELECT COUNT(*) FROM journal").fetchone()[0],
+                          c.execute("PRAGMA user_version").fetchone()[0]), (7, 0, 0))
+        c.close()
+        self._with(path)
+        first = stored(1, "IN")
+        db._ready = False
+        db.init()      # a second start changes nothing
+        self.assertEqual((stored(1, "IN"), first["jn"]), (first, 1))
+
+    def test_a_newer_database_is_not_touched(self):
+        path = self._old_database([])
+        c = sqlite3.connect(path)
+        c.execute("PRAGMA user_version = 99")
+        c.close()
+        with self.assertRaisesRegex(SystemExit, "newer version"):
+            self._with(path)
 
     def test_shutdown_waits_for_the_settlement_task(self):
         async def run():

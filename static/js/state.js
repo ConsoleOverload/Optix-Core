@@ -19,13 +19,16 @@ export const S = {
   viewDesk: null,        // desk shown in Portfolio / Analytics / Journal
   health: null,
   costs: null,           // charge rates from the server
+  features: {},          // optional features the server has switched on
+  replay: null,          // the practice session, while the Time Machine is on (replay.js)
+  era: 0,                // goes up when it is entered or left: answers asked for before then are dropped
 };
 
 const KEYS = {
   theme: 'paperdesk.theme', und: 'paperdesk.und', greeks: 'paperdesk.greeks', chart: 'paperdesk.chart',
   sound: 'paperdesk.sound', nside: 'paperdesk.nside', recent: 'paperdesk.recent', lev: 'paperdesk.lev',
   chainOi: 'paperdesk.chainOi', oiShow: 'paperdesk.oiShow',
-  costsNote: 'paperdesk.costsNote', presetSide: 'paperdesk.presetSide', lastIN: 'paperdesk.lastIN', lastGL: 'paperdesk.lastGL',
+  costsNote: 'paperdesk.costsNote', watch: 'paperdesk.watch', presetSide: 'paperdesk.presetSide', lastIN: 'paperdesk.lastIN', lastGL: 'paperdesk.lastGL',
   thisOnly: 'paperdesk.thisonly', legacy: 'paperdesk.legacyImported',
 };
 export function getPref(k, d = null) {

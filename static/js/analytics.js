@@ -6,7 +6,7 @@ import { analyzePayoff, bs, intr, quote, atmIv, priceInfo, RATE, YEAR_MS } from 
 import { lineChart, columnChart, barChart, payoffChart } from './charts.js';
 import { classify, KIND_NAMES } from './journal.js';
 import { renderCoach } from './coach.js';
-import { $, esc, money, px, pct, tone, duration, DESKS, contract, localDate } from './util.js';
+import { $, esc, money, px, pct, tone, duration, DESKS, contract, localDate, keepFocus } from './util.js';
 
 let range = 'All';
 let scenU = null;
@@ -21,7 +21,8 @@ function rangeStart(r) {
   return -Infinity;
 }
 
-export function renderAnalytics() {
+export function renderAnalytics() { keepFocus($('#view-analytics'), draw); }
+function draw() {
   const root = $('#view-analytics'), dk = S.viewDesk;
   root.innerHTML = `
     <div class="view-head"><div><h1 id="h-analytics" tabindex="-1">Analytics</h1>
@@ -58,6 +59,12 @@ export function renderAnalytics() {
 }
 
 // ------------------------------------------------------------------ closed trades
+/** Longest run of gains (sign 1) or losses (sign -1). */
+export function streak(list, sign) {
+  let best = 0, run = 0;
+  for (const x of list) { run = x.pl * sign > 0 ? run + 1 : 0; best = Math.max(best, run); }
+  return best;
+}
 function renderClosed() {
   const dk = S.viewDesk, from = rangeStart(range), box = $('#anClosed');
   const all = S.pf[dk].journal.slice().sort((a, b) => a.t1 - b.t1);
@@ -94,9 +101,10 @@ function renderClosed() {
       ${k('Expectancy', money(net / j.length, dk, { sign: true }), 'Average P&amp;L per trade', tone(net))}
       ${k('Average win / loss', `${wins.length ? money(gp / wins.length, dk) : '—'} / ${losses.length ? money(gl / losses.length, dk) : '—'}`)}
       ${k('Reward to risk', wins.length && losses.length ? ((gp / wins.length) / (gl / losses.length)).toFixed(2) : wins.length ? '∞' : '—', 'Average win ÷ average loss')}
-      ${k('Best / worst', `<span class="pos">${money(best.pl, dk, { sign: true })}</span> / <span class="neg">${money(worst.pl, dk, { sign: true })}</span>`, `${esc(contract(best))} / ${esc(contract(worst))}`)}
+      ${k('Best / worst', `<span class="${tone(best.pl)}">${money(best.pl, dk, { sign: true })}</span> / <span class="${tone(worst.pl)}">${money(worst.pl, dk, { sign: true })}</span>`, `${esc(contract(best))} / ${esc(contract(worst))}`)}
       ${k('Max drawdown', money(-mdd, dk), 'Largest fall in cumulative realised P&amp;L', mdd > 0 ? 'neg' : '')}
       ${k('Charges', money(j.reduce((a, x) => a + (x.fee || 0), 0), dk), 'Already taken off every figure here')}
+      ${k('Longest streaks', `${streak(j, 1)} won / ${streak(j, -1)} lost`, 'In a row')}
       ${k('Average holding time', held.length ? duration(held.reduce((a, b) => a + b, 0) / held.length) : '—')}
     </dl>
     <div class="grid-2 section-gap">
@@ -131,16 +139,17 @@ function renderClosed() {
 }
 
 // ------------------------------------------------------------------ equity snapshots
-function renderEquity() {
+export function renderEquity() {
+  if (!$('#anEquity')) return;
   const dk = S.viewDesk, from = rangeStart(range), box = $('#anEquity');
   const all = S.pf[dk].equity || [], pts = all.filter(p => p.t >= from);
   if (pts.length < 2) {
     box.innerHTML = `<div class="empty"><h3>Equity history is still building</h3>
-      <p>Equity (cash plus open positions at mark) is recorded every 5 minutes while Paper Desk is open, and after each trade. ${all.length ? `${all.length} snapshot${all.length === 1 ? '' : 's'} so far${range !== 'All' ? '; try the All range' : ''}.` : 'No snapshots yet on this desk.'}</p></div>`;
+      <p>Equity (cash plus open positions at mark) is recorded by the server every 5 minutes while you hold positions and the market is open, and after each trade. ${all.length ? `${all.length} snapshot${all.length === 1 ? '' : 's'} so far${range !== 'All' ? '; try the All range' : ''}.` : 'No snapshots yet on this desk.'}</p></div>`;
     return;
   }
   const first = pts[0], lastP = pts[pts.length - 1];
-  box.innerHTML = `<p class="chart-cap">Equity (cash plus open positions at mark) from ${pts.length} snapshots recorded while the desk was open (${esc(localDate(first.t))} to ${esc(localDate(lastP.t))}). Periods when Paper Desk was closed are not filled in.</p>
+  box.innerHTML = `<p class="chart-cap">Equity (cash plus open positions at mark) from ${pts.length} snapshots recorded by the server (${esc(localDate(first.t))} to ${esc(localDate(lastP.t))}). Periods without live prices are not filled in.</p>
     <div class="chart-box" id="anEqChart"></div><div class="chart-readout" id="anEqRead"></div>`;
   lineChart($('#anEqChart'), {
     series: [{ name: 'Equity', points: pts.map(p => ({ x: p.t, y: p.eq })), color: 'var(--c1)', width: 2, area: true }],
@@ -171,22 +180,25 @@ function renderScenarios() {
     return { p, c: p.c, K: p.K, q: p.q, e: p.e, expTs: p.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(p.u, p.exp), mark: info ? info.v : p.e };
   });
   const horizon = legs.some(l => l.c !== 'F') ? Math.min(...legs.filter(l => l.c !== 'F').map(l => l.expTs)) : null;
+  // "Now" columns compare model with model, so no move and no volatility change is exactly zero; the
+  // expiry column compares the payoff with today's market price
+  const now0 = new Map(legs.filter(l => l.c !== 'F').map(l => [l, bs(S0, l.K, l.c, (l.expTs - now) / YEAR_MS, Math.max(0.01, l.iv), r).price]));
   const valueAt = (x, ivShift, atHorizon) => legs.reduce((a, l) => {
-    if (l.c === 'F') return a + l.q * (x - l.mark);
+    if (l.c === 'F') return a + l.q * (x - S0);
     let v;
     if (atHorizon && l.expTs <= horizon + 1000) v = intr(x, l.K, l.c);
     else {
       const T = ((atHorizon ? l.expTs - horizon : l.expTs - now)) / YEAR_MS;
       v = bs(x, l.K, l.c, T, Math.max(0.01, l.iv + ivShift), r).price;
     }
-    return a + l.q * (v - l.mark);
+    return a + l.q * (v - (atHorizon ? l.mark : now0.get(l)));
   }, 0);
   const crypto = S.inst[u] && S.inst[u].kind === 'crypto';
   const moves = crypto ? [-20, -10, -5, -2, 0, 2, 5, 10, 20] : [-10, -5, -2, -1, 0, 1, 2, 5, 10];
   const cell = v => `<td class="${tone(v)}">${money(v, dk, { sign: true })}</td>`;
   const hz = horizon ? new Date(horizon) : null;
   box.innerHTML = `<p class="chart-cap">Change in value of your ${ps.length} open ${esc(u)} position${ps.length === 1 ? '' : 's'} from current marks if ${esc(u)} moved instantly.
-    “Now” columns reprice with Black-Scholes at each contract's current implied volatility, shifted by the amount shown; perpetuals move one-for-one.
+    “Now” columns reprice with Black-Scholes at each contract's current implied volatility, shifted by the amount shown; perpetuals move one-for-one. Charges to close are not included.
     ${hz ? `“At nearest expiry” values contracts expiring ${esc(localDate(horizon))} at intrinsic value and later ones with Black-Scholes.` : ''}</p>
     <div class="ws-body free"><table class="tbl scen-tbl"><thead><tr><th class="l" scope="col">${esc(u)} move</th><th scope="col">Level</th>
       <th scope="col">Now, IV −5 pts</th><th scope="col" class="base">Now, IV unchanged</th><th scope="col">Now, IV +5 pts</th>${hz ? '<th scope="col">At nearest expiry</th>' : ''}</tr></thead><tbody>
@@ -204,3 +216,6 @@ function renderScenarios() {
 }
 
 export function refreshAnalytics() { if (!$('#anClosed')) return; renderClosed(); renderEquity(); renderScenarios(); }
+
+// what main.js calls on the view on screen
+export { renderAnalytics as render, refreshAnalytics as refresh };

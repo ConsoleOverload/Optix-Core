@@ -59,7 +59,12 @@
   <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M4 7a2 2 0 0 1 2-2h11v3"/><rect x="4" y="7" width="17" height="12" rx="2"/><path d="M16 13h2"/></symbol>
   <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6l8-3z"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9-4.3-4.1 5.9-.8L12 3.5z"/></symbol>
   <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2.5h-15L6 16z"/><path d="M10 21h4"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.8 12a8.2 8.2 0 1 0 2.5-5.9"/><path d="M3.8 4.6v4h4"/><path d="M12 7.6V12l3 2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5l10.5 6.5L8 18.5v-13z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5.5v13M15 5.5v13"/></symbol>
+  <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9.5 18h5M10.2 21h3.6M12 3a6.2 6.2 0 0 0-3.7 11.2c.8.6 1.2 1.3 1.2 2.1h5c0-.8.4-1.5 1.2-2.1A6.2 6.2 0 0 0 12 3z"/></symbol>
   <symbol id="i-hourglass" viewBox="0 0 24 24"><path d="M6 3h12M6 21h12M7 3c0 5 10 5 10 9s-10 4-10 9M17 3c0 5-10 5-10 9s10 4 10 9"/></symbol>
 </svg>
 
@@ -86,7 +91,8 @@
       </button>
       <div class="popover" id="feedPop" role="dialog" aria-label="Market data source and freshness" hidden></div>
     </div>
-    <div class="wallet" id="wallet" aria-live="off"></div>
+    <div class="account"><button type="button" class="wallet" id="wallet" aria-expanded="false" aria-controls="walletPop"></button>
+      <div class="popover" id="walletPop" role="dialog" aria-label="Funds on this desk" hidden></div></div>
     <span class="save-state" id="saveState" role="status"></span>
     <button type="button" class="icon-btn" id="soundBtn" aria-pressed="true"><svg class="ic" aria-hidden="true"><use href="#i-sound"/></svg><span class="sr-only">Sound alerts</span></button>
     <button type="button" class="icon-btn" id="themeBtn"><svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg><span class="sr-only" id="themeLabel">Switch to dark theme</span></button>
@@ -111,6 +117,7 @@
       <button type="button" class="btn btn-quiet btn-sm" id="btnDismissLegacy">Dismiss</button>
     </div>
 
+    <div class="watch" id="watch" role="group" aria-label="Watchlist" hidden></div>
     <section class="panel mkt" id="mkt" aria-label="Selected instrument"></section>
 
     <section class="panel tv-panel" id="tvPanel" aria-labelledby="h-tv" hidden>
@@ -171,6 +178,7 @@
   <!-- ============================================================ Analytics -->
   <section class="view" id="view-analytics" data-view="analytics" aria-labelledby="h-analytics" hidden></section>
   <!-- ============================================================ Journal -->
+  <section class="view" id="view-account" data-view="account" aria-labelledby="h-account" hidden></section>
   <section class="view" id="view-journal" data-view="journal" aria-labelledby="h-journal" hidden></section>
 </main>
 

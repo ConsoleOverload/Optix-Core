@@ -131,6 +131,28 @@ export function patterns(trades, dk) {
   return out.sort((a, b) => b.cost - a.cost).slice(0, 4);
 }
 
+/** How often trades turned out profitable against the probability shown when they were placed.
+ *  { n, expected, actual, bands: [{ lo, hi, n, expected, actual }] } or null without such trades. */
+export function predictionScore(trades) {
+  const rows = strategies(trades).filter(l => l[0].pop != null).map(l => ({ p: l[0].pop, win: sum(l, 'pl') > 0 ? 1 : 0 }));
+  if (!rows.length) return null;
+  const mean = (l, k) => sum(l, k) / l.length;
+  const bands = [[0, 0.3], [0.3, 0.5], [0.5, 0.7], [0.7, 1.01]].map(([lo, hi]) => ({ lo, hi, l: rows.filter(r => r.p >= lo && r.p < hi) }))
+    .filter(b => b.l.length).map(b => ({ lo: b.lo, hi: Math.min(1, b.hi), n: b.l.length, expected: mean(b.l, 'p'), actual: mean(b.l, 'win') }));
+  return { n: rows.length, expected: mean(rows, 'p'), actual: mean(rows, 'win'), bands };
+}
+
+function scoreHtml(trades) {
+  const s = predictionScore(trades), pc = v => Math.round(v * 100) + '%';
+  if (!s) return '';
+  const gap = s.actual - s.expected, enough = s.n >= 20;
+  return `<div class="section-gap"><h3 class="eyebrow">Prediction score</h3>
+    <p class="chart-cap">When you placed ${s.n === 1 ? 'this trade' : `these ${s.n} trades`}, the ${s.n === 1 ? '' : 'average '}chance of profit shown was <b>${pc(s.expected)}</b>. <b>${pc(s.actual)}</b> made money.
+      ${!enough ? `With fewer than 20, luck decides most of the difference.` : Math.abs(gap) < 0.1 ? 'That is about what the odds said.' : gap < 0 ? 'You win less often than the odds said: look at how you exit, and at charges.' : 'You win more often than the odds said.'}</p>
+    <div class="ws-body free"><table class="tbl score"><thead><tr><th class="l" scope="col">Chance shown</th><th scope="col">Trades</th><th scope="col">Expected wins</th><th scope="col">Actual wins</th></tr></thead><tbody>
+    ${s.bands.map(b => `<tr><td class="l">${pc(b.lo)} to ${pc(b.hi)}</td><td>${b.n}</td><td>${pc(b.expected)}</td><td>${pc(b.actual)}</td></tr>`).join('')}</tbody></table></div></div>`;
+}
+
 /** Coach panel in Analytics. */
 export function renderCoach(box, trades, dk) {
   const parts = trades.map(x => attribute(x, dk)), known = parts.filter(Boolean);
@@ -145,6 +167,6 @@ export function renderCoach(box, trades, dk) {
         <div class="chart-box" id="coChart"></div></div>
       <div><h3 class="eyebrow">What stands out</h3>
         ${list.length ? `<ul class="coach-list">${list.map(x => `<li>${esc(x.text)}</li>`).join('')}</ul>`
-        : `<p class="chart-cap">${n < MIN ? `Patterns appear after ${MIN} closed trades; you have ${n}. Until then, open <b>Review</b> next to a trade in the journal.` : 'No costly habit stands out in this range.'}</p>`}</div></div>`;
+        : `<p class="chart-cap">${n < MIN ? `Patterns appear after ${MIN} closed trades; you have ${n}. Until then, open <b>Review</b> next to a trade in the journal.` : 'No costly habit stands out in this range.'}</p>`}</div></div>${scoreHtml(trades)}`;
   chartOf($('#coChart'), a, dk);
 }

@@ -1,45 +1,42 @@
 """Paper portfolio state per user per desk, with server-side expiry settlement.
 
-The browser runs the order ticket (market orders and manual exits) and saves the desk. Stop-losses,
-targets, limit orders and alerts are the server's job (engine.py). The server is also the authority
-on expiry: each option's expiry timestamp is derived here from its
-expiry code (15:30 IST for NSE/BSE, 08:00 UTC for crypto and gold), never taken from the browser's
-clock, and any option whose expiry has passed on the server clock is settled
-at intrinsic value against the underlying's price at that timestamp (cached per contract in
-settlement_prices), on every read, on every write and from a background loop - so positions
-settle correctly even if nobody had the app open at expiry.
+This module stores desks and settles expired contracts. What users do to a desk is in desk.py; stops,
+targets, limit orders and alerts are in engine.py.
 
-Everything the browser sends is rebuilt field by field (`validate`): unknown fields are dropped,
-numbers must be finite and in range, text is trimmed. Read-check-write runs under a per-desk lock.
-Settlement prices need network calls, so they are looked up before the lock is taken: a slow
-provider can never hold up anybody's saves. The locks live in this process, so run one worker.
+A desk in memory is its present state plus two lists, `journal` and `equity`. While a desk is being
+changed those lists hold only what the change adds: the history itself stays in the database, so no
+command ever has to read it. `load` is the exception and returns everything.
+
+The server is the authority on expiry: each option's expiry timestamp is derived here from its expiry
+code (15:30 IST for NSE/BSE, 08:00 UTC for crypto and gold), never taken from the browser's clock, and
+any option whose expiry has passed is settled at intrinsic value against the underlying's price at that
+timestamp (one price per contract, kept in settlement_prices), whenever the desk is opened and from a
+background loop, so positions settle correctly even if nobody had the app open.
+
+A desk imported from an old version is rebuilt field by field (`validate`): unknown fields are dropped,
+numbers must be finite and in range, text is trimmed. Changes to a desk are made one at a time, under a
+lock, and stored only if the desk is still at the revision that was read, so no update can be lost.
+Settlement prices need network calls, so they are looked up before the lock is taken: a slow provider
+can never hold up anybody's orders.
 """
 import datetime as dt
 import json
 import logging
 import math
 import threading
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
-from . import bs, config, costs, db, expiry, market
+from . import bs, config, costs, db, expiry, ledger, market
 from .instruments import resolve
 
 log = logging.getLogger("paperdesk.portfolio")
 
 DESKS = ("IN", "GL")
-MAX_POS, MAX_ORDERS, MAX_JOURNAL, MAX_NOTICES, MAX_EQUITY, MAX_ALERTS = 500, 500, 5000, 50, 3000, 50
+MAX_POS, MAX_ORDERS, MAX_NOTICES, MAX_EQUITY, MAX_ALERTS = 500, 500, 50, 3000, 50
 
 
 class StateError(ValueError):
     pass
-
-
-class Conflict(Exception):
-    """The desk changed on the server (another window, or an expiry settlement) since the
-    client last loaded it. Carries the current state so the client can adopt it."""
-    def __init__(self, state: dict):
-        super().__init__("This desk was changed elsewhere since it was loaded.")
-        self.state = state
 
 
 _locks = [threading.Lock() for _ in range(64)]
@@ -53,7 +50,10 @@ def _lock(user_id: int, desk: str) -> threading.Lock:
 def fresh_state(desk: str) -> dict:
     cap = config.START_CAPITAL[desk]
     return {"cash": cap, "start": cap, "real": 0.0, "pos": [], "pendingOrders": [], "journal": [],
-            "uid": 0, "notices": [], "equity": [], "alerts": [], "costs": True, "rev": 0}
+            "uid": 0, "notices": [], "equity": [], "alerts": [], "costs": True, "rev": 0, "limits": {},
+            "jn": 0, "en": 0, "et": 0,      # closed trades and equity points stored, and the time of the last point
+            "jv": 0, "ev": 0,               # raised when that history changes other than by growing
+            "ln": 0, "lh": ""}              # entries in the ledger, and the hash of the last one
 
 
 MAX_NUM = 1e15                 # far beyond any paper balance; keeps every sum finite
@@ -175,6 +175,8 @@ def _position(raw: dict, desk: str) -> dict:
     out["sl"], out["tp"] = _level(raw.get("sl"), "stop-loss"), _level(raw.get("tp"), "target")
     if raw.get("fill") in FILLS:
         out["fill"] = raw["fill"]
+    if raw.get("trail") is not None:
+        out["trail"] = _level(raw["trail"], "trailing distance")
     _entry_facts(raw, out)
     return out
 
@@ -185,8 +187,15 @@ def _order(raw: dict, desk: str) -> dict:
     if out["targetPx"] is None:
         raise StateError("limit price must be positive")
     out["type"] = "LIMIT"
+    out["sl"], out["tp"] = _level(raw.get("sl"), "stop-loss"), _level(raw.get("tp"), "target")
     _entry_facts(raw, out, ("g", "pop"))
     return out
+
+
+def _limits(raw) -> dict:
+    """The user's own risk rules: most to lose on one trade, and in one day."""
+    raw = raw if isinstance(raw, dict) else {}
+    return {k: v for k in ("trade", "day") if (v := _level(raw.get(k), "limit")) is not None}
 
 
 def _alert(raw: dict, desk: str) -> dict:
@@ -244,7 +253,7 @@ def _notice_entry(raw: dict, _desk: str) -> dict:
 
 
 def _equity_points(raw) -> list:
-    """Equity snapshots recorded by the browser while the desk is open: [{t, eq, real, upl}]."""
+    """Equity points of an imported or older desk: [{t, eq, real, upl}], in order of time."""
     if not isinstance(raw, list):
         return []
     out = []
@@ -277,7 +286,7 @@ def validate(desk: str, state: dict) -> dict:
     out["uid"] = _int(state.get("uid"), "uid")
     out["rev"] = _int(state.get("rev"), "rev")
     for key, cap, build in (("pos", MAX_POS, _position), ("pendingOrders", MAX_ORDERS, _order),
-                            ("journal", MAX_JOURNAL, _journal_entry), ("notices", MAX_NOTICES, _notice_entry),
+                            ("journal", MAX_INT, _journal_entry), ("notices", MAX_NOTICES, _notice_entry),
                             ("alerts", MAX_ALERTS, _alert)):
         val = state.get(key, [])
         if not isinstance(val, list):
@@ -285,6 +294,8 @@ def validate(desk: str, state: dict) -> dict:
         out[key] = [build(v, desk) for v in val[-cap:] if isinstance(v, dict)]
     out["equity"] = _equity_points(state.get("equity"))
     out["costs"] = state.get("costs") is not False
+    out["jv"], out["ev"] = _int(state.get("jv"), "jv"), _int(state.get("ev"), "ev")
+    out["limits"] = _limits(state.get("limits"))
     return out
 
 
@@ -295,14 +306,52 @@ def next_expiry(desk: str, state: dict) -> int:
     return min((t for t in ts if t is not None), default=db.NEVER)
 
 
-def _watch(state: dict) -> str:
+def index(desk: str, state: dict) -> Tuple[int, str, int]:
+    """What the background loops look for without opening the desk: next expiry, what the order engine
+    must watch, and the number of open positions."""
     from . import engine   # engine imports this module
     w = engine.watch(state)
-    return json.dumps(w, separators=(",", ":"), allow_nan=False) if w else ""
+    return next_expiry(desk, state), db.dumps(w) if w else "", len(state["pos"])
 
 
-def _store(user_id: int, desk: str, state: dict) -> None:
-    db.put_portfolio(user_id, desk, state, next_expiry(desk, state), _watch(state))
+# ------------------------------------------------------------------ reading and storing
+def _open(user_id: int, desk: str) -> Optional[dict]:
+    """The stored desk without its history, or None if there is none yet."""
+    text = db.desk(user_id, desk)
+    return None if text is None else {**json.loads(text), "journal": [], "equity": []}
+
+
+def split(state: dict) -> Tuple[dict, List[dict], List[dict], dict]:
+    """A changed desk as (what it is now, trades closed, equity points added, what else to do with its history)."""
+    journal, equity = state["journal"], state["equity"]
+    state["jn"] += len(journal)
+    if equity:
+        state["en"] += len(equity)
+        state["et"] = equity[-1]["t"]
+    todo = state.pop("todo", {})
+    return {k: v for k, v in state.items() if k not in ("journal", "equity", "log")}, journal, equity, todo
+
+
+def _store(user_id: int, desk: str, state: dict, was: Optional[int], entries: Iterable[tuple] = ()) -> bool:
+    """Write a desk and what its history gained. False if the stored desk is no longer at revision `was`."""
+    core, journal, equity, todo = split(state)
+    return db.commit_desk(user_id, desk, was, core, index(desk, core), journal, equity, todo, entries)
+
+
+def forget(state: dict, what: str) -> None:
+    """Clear the `journal` or `equity` history once the change is stored."""
+    state.setdefault("todo", {}).setdefault("clear", []).append(what)
+    state[what] = []
+    if what == "journal":
+        state.update(jn=0, jv=state["jv"] + 1)
+    else:
+        state.update(en=0, et=0, ev=state["ev"] + 1)
+
+
+def thin_equity(state: dict) -> None:
+    """Keep the recent detail of a long equity history and drop every other point of the older half."""
+    state.setdefault("todo", {})["thin"] = True
+    state.update(en=state["en"] - state["en"] // 2 // 2, ev=state["ev"] + 1)
 
 
 def notice(state: dict, kind: str, text: str, ts: int, **more) -> None:
@@ -311,21 +360,49 @@ def notice(state: dict, kind: str, text: str, ts: int, **more) -> None:
     state["notices"] = (state.get("notices") or [])[-(MAX_NOTICES - 1):] + [{"kind": kind, "text": text, "ts": ts, **more}]
 
 
-def update(user_id: int, desk: str, change: Callable) -> List[dict]:
-    """Apply `change(state) -> events` to a stored desk under its lock. Saved only if it did something."""
+def update(user_id: int, desk: str, change: Callable) -> Tuple[Optional[dict], List[dict]]:
+    """Apply `change(state) -> events` to a stored desk, and store it if that did something. Returns the
+    desk as it now is, and the events. Should another process change the desk meanwhile, `change` runs
+    again on the newer one."""
     with _lock(user_id, desk):
-        st = db.get_portfolio(user_id, desk)
-        if st is None:
-            return []
-        for k, v in fresh_state(desk).items():   # fields an older version did not store
-            st.setdefault(k, v)
-        events = change(st)
-        if events:
-            st["rev"] = int(st.get("rev", 0)) + 1
-            _store(user_id, desk, st)
-        return events
+        for _ in range(8):
+            st = _open(user_id, desk)
+            if st is None:
+                return None, []
+            opening = ledger.before(st)
+            events = change(st)
+            if not events:
+                return st, []
+            entries = ledger.seal(st, opening)
+            was = st["rev"]
+            st["rev"] = was + 1
+            if _store(user_id, desk, st, was, entries):
+                return st, events
+    raise StateError("This desk is being changed by something else. Try again.")
 
 
+def current(user_id: int, desk: str) -> dict:
+    """The desk as it now is, without its history: created if it is new, anything expired settled."""
+    st = _open(user_id, desk)
+    if st is None:
+        st = fresh_state(desk)
+        if not _store(user_id, desk, st, None):      # another request made it meanwhile
+            st = _open(user_id, desk)
+        return st
+    if next_expiry(desk, st) <= expiry.now_ms():
+        st, _ = _settle_stored(user_id, desk, st)
+    return st
+
+
+def load(user_id: int, desk: str) -> dict:
+    """A whole desk, history included."""
+    st = current(user_id, desk)
+    for key, rows in (("journal", db.journal_rows), ("equity", db.equity_rows)):
+        st[key] = [json.loads(x) for x in rows(user_id, desk)]
+    return st
+
+
+# ------------------------------------------------------------------ settlement
 def _due(desk: str, state: Optional[dict], now: int) -> set:
     """{(symbol, expiry timestamp)} of the expired option positions in a desk."""
     out = set()
@@ -378,6 +455,8 @@ def settle(desk: str, state: dict, now: int = None, price: Callable = None) -> T
         exp_label = p.get("expLabel") or p.get("exp") or ""
         note = (f"Expired ITM - settled at intrinsic {cur}{x:,.2f} (underlying {S:,.2f}, {src})" if x > 0
                 else f"Expired worthless OTM (underlying {S:,.2f}, {src})")
+        ledger.note(state, "settle", id=p.get("id"), g=p.get("g"), u=p["u"], K=K, c=cp, exp=p.get("exp"), q=q, e=e, px=x, fee=fee, pl=pl, r=pl / state["start"] * 100 if state.get("start") else None,
+                    spot=S, src=src, at=ts)
         state.setdefault("journal", []).append({
             "id": p.get("id"), "u": p["u"], "K": K, "c": cp, "q": q, "e": e, "x": x, "pl": pl,
             "t0": p.get("t", 0), "t1": ts, "n": note, "exp": p.get("exp", ""), "expLabel": exp_label,
@@ -399,63 +478,13 @@ def settle(desk: str, state: dict, now: int = None, price: Callable = None) -> T
         else:
             orders.append(o)
     state["pendingOrders"] = orders
-    if events:
-        state["rev"] = int(state.get("rev", 0)) + 1
     return state, events
 
 
-def _settle_stored(user_id: int, desk: str, known: Optional[dict] = None) -> Tuple[Optional[dict], List[dict]]:
-    """Settle a stored desk: prices first, then re-read and update under the lock."""
-    price = _lookup(_due(desk, db.get_portfolio(user_id, desk), expiry.now_ms()), known)
-    with _lock(user_id, desk):
-        st = db.get_portfolio(user_id, desk)
-        if st is None:
-            return None, []
-        st, events = settle(desk, st, price=price)
-        if events:
-            _store(user_id, desk, st)
-        return st, events
-
-
-def load(user_id: int, desk: str) -> Tuple[dict, List[dict]]:
-    st, events = _settle_stored(user_id, desk)
-    if st is not None:
-        return st, events
-    with _lock(user_id, desk):
-        st = db.get_portfolio(user_id, desk)  # another request may have created it meanwhile
-        if st is None:
-            st = fresh_state(desk)
-            _store(user_id, desk, st)
-        return st, []
-
-
-HISTORY = ("journal", "equity")   # the large, mostly append-only parts of a desk
-
-
-def save(user_id: int, desk: str, incoming: dict, keep: tuple = ()) -> Tuple[dict, List[dict]]:
-    """`keep` names history the client left out because it has not changed since the revision it
-    sends: the stored copy is used, so a small edit does not carry thousands of old trades.
-
-    Optimistic concurrency: the client sends the `rev` it last received. If the stored desk
-    has moved on (another window saved, or the server settled an expiry), the save is refused
-    with Conflict instead of silently overwriting newer data."""
-    st = validate(desk, incoming)
-    now = expiry.now_ms()
-    price = _lookup(_due(desk, st, now) | _due(desk, db.get_portfolio(user_id, desk), now))
-    with _lock(user_id, desk):
-        stored = db.get_portfolio(user_id, desk)
-        stored_rev = int(stored.get("rev", 0)) if stored else 0
-        if stored is not None and st["rev"] < stored_rev:
-            cur, events = settle(desk, stored, price=price)
-            if events:
-                _store(user_id, desk, cur)
-            raise Conflict(cur)
-        for k in keep:
-            st[k] = (stored or {}).get(k) or []
-        st["rev"] = stored_rev + 1
-        st, events = settle(desk, st, price=price)
-        _store(user_id, desk, st)
-        return st, events
+def _settle_stored(user_id: int, desk: str, st: Optional[dict], known: Optional[dict] = None) -> Tuple[Optional[dict], List[dict]]:
+    """Settle what has expired in a stored desk (`st` is a copy just read). Prices come first, unlocked."""
+    price = _lookup(_due(desk, st, expiry.now_ms()), known)
+    return update(user_id, desk, lambda s: settle(desk, s, price=price)[1])
 
 
 def settle_all() -> int:
@@ -463,18 +492,7 @@ def settle_all() -> int:
     n, known = 0, {}  # one price lookup per contract per pass, however many desks hold it
     for user_id, desk in db.portfolios_due(expiry.now_ms()):
         try:
-            st, events = _settle_stored(user_id, desk, known)
-            n += len(events)
-            if st is not None and not events:
-                reindex(user_id, desk)
+            n += len(_settle_stored(user_id, desk, _open(user_id, desk), known)[1])
         except Exception as e:  # one bad portfolio must not stop the loop
             log.warning("settlement failed for user %s desk %s: %s", user_id, desk, e)
     return n
-
-
-def reindex(user_id: int, desk: str) -> None:
-    """Fill in the index columns of a desk stored by an older version."""
-    with _lock(user_id, desk):
-        st = db.get_portfolio(user_id, desk)
-        if st is not None:
-            db.set_index(user_id, desk, next_expiry(desk, st), int(st.get("rev") or 0), _watch(st))

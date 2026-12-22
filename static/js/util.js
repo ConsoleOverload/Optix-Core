@@ -26,11 +26,11 @@ export const num = (v, desk = 'IN', max = 2, min = max) => (ok(v) ? nf(DESKS[des
 export const px = (v, desk) => (ok(v) ? nf(DESKS[desk].loc, priceDp(v, desk), priceDp(v, desk)).format(+v) : '—');
 export const qty = (v, desk) => num(Math.abs(v), desk, 4, 0);
 
-/** Money amount with currency symbol. INR shows whole rupees, USD shows cents. */
+/** Money amount with currency symbol. INR shows whole rupees (paise below 100), USD shows cents. */
 export function money(v, desk, { dp, sign = false } = {}) {
   if (!ok(v)) return '—';
   const D = DESKS[desk];
-  const d = dp ?? (desk === 'IN' ? 0 : 2);
+  const d = dp ?? (desk === 'IN' && (Math.abs(v) >= 100 || Number.isInteger(+v)) ? 0 : 2);     // paise matter below ₹100
   const body = D.cur + nf(D.loc, d, d).format(Math.abs(v));
   const rounded = +Math.abs(v).toFixed(d);
   if (sign) return (rounded === 0 ? '' : v > 0 ? '+' : '−') + body;
@@ -144,6 +144,17 @@ export const toCsv = rows => {
 export const icon = (name, cls = '') =>
   `<svg class="ic ${cls}" aria-hidden="true" focusable="false"><use href="#i-${name}"></use></svg>`;
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+/** Scroll behaviour that respects the reduced-motion setting. */
+export const motion = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+/** Set HTML only when it differs, and not while the reader has text selected in it. */
+export function setHtml(el, html) {
+  if (!el || el._html === html) return false;
+  const sel = window.getSelection && getSelection();
+  if (sel && !sel.isCollapsed && el.contains(sel.anchorNode)) return false;
+  el._html = html;
+  el.innerHTML = html;
+  return true;
+}
 export function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -153,11 +164,13 @@ export const uid = p => `${p}-${++uidSeq}`;
 /** Replace children while keeping focus on an element with the same data-focus key if possible. */
 export function keepFocus(container, render) {
   const a = document.activeElement;
-  const key = a && container.contains(a) ? a.getAttribute('data-focus') : null;
+  const at = n => a.getAttribute(n), inside = a && container.contains(a);
+  const key = inside ? at('data-focus') : null;
+  const by = inside && !key ? (a.id ? `#${CSS.escape(a.id)}` : ['data-desk', 'data-range', 'data-sort', 'data-jsort'].filter(at).map(n => `[${n}="${CSS.escape(at(n))}"]`)[0]) : null;
   const sel = key && 'selectionStart' in a ? [a.selectionStart, a.selectionEnd] : null;
   render();
-  if (key) {
-    const el = container.querySelector(`[data-focus="${CSS.escape(key)}"]`);
+  if (key || by) {
+    const el = container.querySelector(by || `[data-focus="${CSS.escape(key)}"]`);
     if (el) { el.focus({ preventScroll: true }); if (sel && el.setSelectionRange) try { el.setSelectionRange(...sel); } catch { /* ignore */ } }
   }
 }

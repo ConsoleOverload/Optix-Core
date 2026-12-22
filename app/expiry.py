@@ -151,6 +151,7 @@ def build_expiries(dates: Iterable[dt.date], desk: str, now: Optional[int] = Non
 
 
 NSE_OPEN, NSE_PREOPEN = dt.time(9, 15), dt.time(9, 0)
+NSE_DAY_MS = 22_500_000      # from the open to the close
 
 
 def _next_nse_open(d: dt.date) -> int:

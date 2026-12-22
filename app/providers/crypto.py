@@ -6,7 +6,8 @@ bid/ask, mark IV and Greeks, plus linear perps (incl. XAUTUSDT, a 1-troy-oz gold
 All option venues here expire at 08:00 UTC.
 """
 import datetime as dt
-from typing import Dict, Optional
+import math
+from typing import Dict, List, Optional, Tuple
 
 from .. import config
 from ..net import CACHE, UpstreamError, breaker, get_json
@@ -27,7 +28,7 @@ def _f(x) -> Optional[float]:
         v = float(x)
     except (TypeError, ValueError):
         return None
-    return v
+    return v if math.isfinite(v) else None
 
 
 def _bybit_get(path: str, params: dict) -> dict:
@@ -181,6 +182,24 @@ def deribit_options(base: str, ttl: float) -> Dict:
         return {"chains": out, "underlying": und}
     hit = CACHE.fetch(("der_opt", base), ttl, fetch, stale_ttl=180)
     return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
+
+
+# ---------- history ----------
+def index_path(symbol: str, start_ms: int, end_ms: int) -> List[Tuple[int, float]]:
+    """[(end of the minute, ms; Bybit index price)] of a past period."""
+    out = {}
+    for at in range(start_ms, end_ms, 1000 * 60_000):
+        rows = _bybit_get("index-price-kline", {"category": "linear", "symbol": symbol, "interval": "1", "limit": 1000,
+                                                "start": at, "end": min(end_ms, at + 1000 * 60_000) - 1}).get("list") or []
+        out.update({int(r[0]) + 60_000: float(r[4]) for r in rows})
+    return sorted((t, c) for t, c in out.items() if start_ms < t <= end_ms)
+
+
+def dvol_path(currency: str, start_ms: int, end_ms: int) -> List[Tuple[int, float]]:
+    """[(end of the hour, ms; Deribit's volatility index for BTC or ETH, %)]."""
+    j = _deribit.call(lambda: get_json(DERIBIT + "get_volatility_index_data", {"currency": currency, "resolution": "3600",
+                                                                               "start_timestamp": start_ms - 7_200_000, "end_timestamp": end_ms}, timeout=8))
+    return sorted((int(r[0]) + 3_600_000, float(r[4])) for r in (j.get("result") or {}).get("data") or [])
 
 
 # ---------- settlement ----------
