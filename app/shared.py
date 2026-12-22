@@ -14,7 +14,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
-from . import db, market
+from . import db, gamma, market
 from .instruments import resolve
 
 KEEP = 1.0             # seconds a finished answer is shared
@@ -48,14 +48,14 @@ class Answer:
 
 
 class Shared:
-    def __init__(self, build: Callable[..., Answer]):
-        self._build = build
+    def __init__(self, build: Callable[..., Answer], keep: float = KEEP):
+        self._build, self._keep = build, keep
         self._ready: "OrderedDict[tuple, Answer]" = OrderedDict()
         self._jobs: dict = {}
 
     def ready(self, key: tuple) -> Optional[Answer]:
         hit = self._ready.get(key)
-        return hit if hit and time.monotonic() - hit.at < KEEP else None
+        return hit if hit and time.monotonic() - hit.at < self._keep else None
 
     async def get(self, *key) -> Answer:
         hit = self.ready(key)
@@ -74,7 +74,7 @@ class Shared:
             return
         self._ready[key] = job.result()
         self._ready.move_to_end(key)
-        while len(self._ready) > MOST or time.monotonic() - next(iter(self._ready.values())).at > 60:
+        while len(self._ready) > MOST or time.monotonic() - next(iter(self._ready.values())).at > 90:
             self._ready.popitem(last=False)
 
     def clear(self) -> None:
@@ -88,3 +88,5 @@ def _chain(sym: str, expiry: Optional[str], strikes: int, extra: tuple) -> Answe
 
 
 CHAINS = Shared(_chain)
+GAMMA = Shared(lambda sym, code: Answer(gamma.exposure(resolve(sym), code)), 8)
+TERM = Shared(lambda sym: Answer(gamma.term(resolve(sym))), 60)

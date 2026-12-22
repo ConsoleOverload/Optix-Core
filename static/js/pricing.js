@@ -113,9 +113,16 @@ export const levOf = p => p.lev || +(getPref('lev', '5') || 5);
 export function margin(list) {
   let m = 0;
   for (const p of list) if (p.c === 'F') m += Math.abs(p.q) * (S.perp[p.u] || p.e) / levOf(p);
-  const unds = [...new Set(list.filter(p => p.c !== 'F').map(p => p.u))];
-  for (const u of unds) {
-    const ps = list.filter(p => p.u === u && p.c !== 'F');
+  // on their expiry day NSE and BSE options get no relief for a position in a later expiry
+  const day = t => Math.floor((t + 198e5) / 864e5), today = day(serverNow()), groups = new Map();
+  for (const p of list) {
+    if (p.c === 'F') continue;
+    const k = `${p.u}|${!!p.expTs && deskOf(p.u) === 'IN' && day(p.expTs) === today}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(p);
+  }
+  for (const ps of groups.values()) {
+    const u = ps[0].u;
     const sh = ps.filter(p => p.q < 0);
     if (!sh.length) continue;
     const Sx = S.spot[u] || Math.max(...ps.map(p => p.K));

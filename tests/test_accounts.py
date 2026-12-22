@@ -188,6 +188,54 @@ class Trading(unittest.TestCase):
         self.refused("stop for the day", leg(u="NIFTY", limit=5), dk="IN", type="LMT")
         self.assertEqual(len(stored(self.uid, "IN")["pos"]), 1)
 
+    def rules(self, **kw):
+        return self.do(desk.settings, {"desk": "GL", "limits": kw})["message"]
+
+    def test_orders_a_day(self):
+        self.rules(count=2)
+        self.order(leg())
+        self.refused("", leg(lots=0))                                 # a refused order does not count
+        self.order(leg(limit=5), type="LMT")
+        self.refused("at most 2 orders", leg())
+        self.do(desk.exit_positions, {"desk": "GL", "ids": [1]})
+        self.now += 86_400_000
+        self.order(leg())
+
+    def test_pause_after_a_loss(self):
+        self.rules(pause=30)
+        self.order(leg())
+        self.do(desk.exit_positions, {"desk": "GL", "ids": [1]})           # bought at 11, sold at 9
+        self.refused("30 minutes to go", leg())
+        self.now += 29 * 60_000 + 1
+        self.refused("1 minute to go", leg())
+        self.now += 60_000
+        self.order(leg())
+        self.assertEqual(desk._last_loss([{"t1": 5, "id": 1, "g": 1, "pl": -3}, {"t1": 5, "id": 2, "g": 1, "pl": 4}]), 0)      # a losing leg of a winning spread
+
+    def test_locked_rules_hold_until_tomorrow(self):
+        self.rules(trade=100, count=3, lock=True)
+        self.assertEqual(self.rules(trade=50, count=3, lock=True), "Saved.")
+        for looser in ({"trade": 60, "count": 3, "lock": True}, {"count": 3, "lock": True}, {"trade": 50, "count": 3}, {}):
+            self.assertIn("from tomorrow", self.rules(**looser))
+            self.assertEqual(self.st()["limits"], {"trade": 50, "count": 3, "lock": True})
+        for way_round in ((desk.journal, {"clear": True}), (desk.settings, {"reset": True})):
+            with self.assertRaisesRegex(portfolio.StateError, "locked"):
+                self.do(way_round[0], {"desk": "GL", **way_round[1]})
+        self.now += 86_400_000
+        self.order(leg(lots=9))                                            # the last change, no rules at all, applies now
+        self.assertEqual((self.st()["limits"], "next" in self.st()), ({}, False))
+        self.do(desk.settings, {"desk": "GL", "reset": True})
+
+    def test_no_calendar_relief_on_expiry_day(self):
+        day = "2026-12-22"
+        near = {"u": "NIFTY", "c": "C", "K": 25000.0, "q": -65.0, "e": 50.0, "exp": day, "expTs": expiry.code_to_ts(day, "IN")}
+        far = {**near, "q": 65.0, "exp": "2026-12-29", "expTs": expiry.code_to_ts("2026-12-29", "IN")}
+        m = lambda now: engine.margin([near, far], {"NIFTY": 25000.0}, None, now)
+        self.assertEqual((m(OPEN - 86_400_000), m(0)), (0, 0))
+        self.assertAlmostEqual(m(OPEN), 0.15 * 65 * 25000)                 # the 22nd: the short call stands alone
+        crypto = [{**p, "u": "SOL", "exp": day, "expTs": expiry.code_to_ts(day, "GL")} for p in (near, far)]
+        self.assertEqual(engine.margin(crypto, {"SOL": 25000.0}, None, OPEN), 0)
+
     def test_worst_case(self):
         L = lambda c, K, q, e: {"c": c, "K": K, "q": q, "e": e}
         self.assertEqual(desk.worst_case([L("C", 100, 1, 5), L("C", 110, -1, 2)]), 3)
@@ -361,7 +409,7 @@ class Accounts(unittest.TestCase):
 
     def test_everything_needs_a_session(self):
         import server
-        public = {"/api/config", "/api/instruments", "/api/chain", "/api/quote", "/api/health", "/api/auth/signup", "/api/auth/login",
+        public = {"/api/config", "/api/instruments", "/api/chain", "/api/gamma", "/api/term", "/api/quote", "/api/health", "/api/auth/signup", "/api/auth/login",
                   "/api/auth/guest", "/api/auth/reset", "/api/auth/logout"}
         for r in server.app.routes:
             path = getattr(r, "path", "")

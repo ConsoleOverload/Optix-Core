@@ -44,6 +44,9 @@ class Live:
     def trade(self, desk: str, trade_id: int, t1: int) -> Optional[tuple]:
         return db.journal_find(self.user_id, desk, trade_id, t1)
 
+    def trades_since(self, desk: str, t: int) -> List[dict]:
+        return db.trades_since(self.user_id, desk, t)
+
     def closed_since(self, desk: str, t: int) -> float:
         return db.closed_since(self.user_id, desk, t)
 
@@ -63,7 +66,7 @@ def _slim(items: List[dict]) -> List[dict]:
 
 
 # ------------------------------------------------------------------ sending a desk to the browser
-PRIVATE = ("journal", "equity", "keys", "jn", "en", "et", "ln", "lh", "gap", "log")      # not part of what the browser is sent as such
+PRIVATE = ("journal", "equity", "keys", "jn", "en", "et", "ln", "lh", "gap", "log", "today")      # not part of what the browser is sent as such
 
 
 def token(st: dict) -> str:
@@ -232,7 +235,7 @@ def day_result(book, desk: str, st: dict, px: engine.Prices) -> float:
 
 def _rules(book, desk: str, st: dict, px: engine.Prices, new: List[dict]) -> None:
     """The user's own limits. They stop new trades, never exits."""
-    lim = st.get("limits") or {}
+    lim = _roll(desk, st, px.now)
     money = lambda v: engine._pl(desk, abs(v))[1:]
     if lim.get("trade"):
         worst = worst_case(new)
@@ -243,6 +246,36 @@ def _rules(book, desk: str, st: dict, px: engine.Prices, new: List[dict]) -> Non
         now = day_result(book, desk, st, px)
         if now <= -lim["day"]:
             raise Refused(f"Your rule: stop for the day after losing {money(lim['day'])}. You are at {engine._pl(desk, now)} today, so new trades wait until tomorrow. You can still exit.")
+    if lim.get("count") and st["today"][1] >= lim["count"]:
+        raise Refused(f"Your rule: at most {lim['count']} order{'s' if lim['count'] > 1 else ''} a day. You have placed them all, so new trades wait until tomorrow. You can still exit.")
+    if lim.get("pause"):
+        last = _last_loss(book.trades_since(desk, px.now - lim["pause"] * 60_000))
+        if last:
+            left = max(1, -(-(last + lim["pause"] * 60_000 - px.now) // 60_000))
+            raise Refused(f"Your rule: pause for {lim['pause']} minutes after a losing trade. {left} minute{'s' if left > 1 else ''} to go. You can still exit.")
+
+
+def _last_loss(trades: List[dict]) -> int:
+    """When the last losing trade closed, 0 if none. Legs closed together are one trade."""
+    pl: Dict[tuple, float] = {}
+    for j in trades:
+        k = (j["t1"], j.get("g") or j["id"])
+        pl[k] = pl.get(k, 0) + j["pl"]
+    return max((t for (t, _), v in pl.items() if v < 0), default=0)
+
+
+def _roll(desk: str, st: dict, now: int) -> dict:
+    """The rules in force now: loosened ones take over, and the count of orders starts again, on a new day."""
+    today = day_start(desk, now)
+    if st.get("next") and today >= st["next"]["from"]:
+        st["limits"] = st.pop("next")["limits"]
+    if (st.get("today") or [0])[0] != today:
+        st["today"] = [today, 0]
+    return st.get("limits") or {}
+
+
+def _looser(old: dict, new: dict) -> bool:
+    return any((new.get(k) or float("inf")) > (old.get(k) or float("inf")) for k in ("trade", "day", "count")) or new.get("pause", 0) < old.get("pause", 0) or bool(old.get("lock") and not new.get("lock"))
 
 
 def order(book, body: dict) -> str:
@@ -270,6 +303,7 @@ def order(book, body: dict) -> str:
             if len(st["pendingOrders"]) + len(legs) > portfolio.MAX_ORDERS:
                 raise Refused("You have too many resting orders. Cancel some first.")
             _rules(book, desk, st, px, [{**x, "e": x["limit"]} for x in legs])
+            st["today"][1] += 1
             for x in legs:
                 st["pendingOrders"].append(new(x, targetPx=x["limit"], type="LIMIT", sl=x["sl"], tp=x["tp"]))
             return {"message": f"{len(legs)} limit orders placed." if len(legs) > 1 else "Limit order placed."}
@@ -294,12 +328,13 @@ def order(book, body: dict) -> str:
         perps = {u: t["mark"] for u, t in px.perps.items()}
         after = st["pos"] + fills
         spots = _spots(book, px, after)
-        held, need = engine.margin(st["pos"], spots, perps), engine.margin(after, spots, perps)
+        held, need = engine.margin(st["pos"], spots, perps, now), engine.margin(after, spots, perps, now)
         if st["cash"] - cost - fees - need < 0:
             money = lambda v: engine._px(desk, v)
             raise Refused(f"Not enough virtual funds: this order needs about {money(cost + fees + need - held)} (premium, charges and margin) and {money(st['cash'] - held)} is available.")
         st["cash"] -= cost + fees
         st["pos"] = after
+        st["today"][1] += 1
         for p in fills:
             ledger.note(st, "open", id=p["id"], g=p.get("g"), u=p["u"], K=p["K"], c=p["c"], exp=p.get("exp"), q=p["q"], px=p["e"], fee=p["fee"], order="market", **ledger.receipt(px, p))
         snapshot(st, px)
@@ -426,6 +461,7 @@ def journal(book, body: dict) -> str:
 
     def go(st):
         if body.get("clear") is True:
+            _unlocked(desk, st, book.now(), "The journal can be cleared")
             portfolio.forget(st, "journal")
             return {"message": "Journal cleared."}
         found = book.trade(desk, _int(body.get("id"), "id"), _int(body.get("t1"), "time"))
@@ -442,12 +478,19 @@ def journal(book, body: dict) -> str:
     return run(book, desk, body, go)
 
 
+def _unlocked(desk: str, st: dict, now: int, what: str) -> None:
+    """Clearing the record would be a way round a locked rule."""
+    if _roll(desk, st, now).get("lock"):
+        raise Refused(f"Your rules are locked. {what} the day after you switch the lock off, under Risk rules in the account menu.")
+
+
 def settings(book, body: dict) -> str:
     """reset | start (starting capital) | costs (include charges) | limits {trade, day}"""
     desk = str(body.get("desk"))
 
     def go(st):
         if body.get("reset") is True:
+            _unlocked(desk, st, book.now(), "The desk can be reset")
             st.update(cash=st["start"], real=0.0, pos=[], pendingOrders=[], alerts=[])
             portfolio.forget(st, "equity")
             ledger.note(st, "reset")
@@ -462,7 +505,12 @@ def settings(book, body: dict) -> str:
         if "costs" in body:
             st["costs"] = body["costs"] is not False
         if isinstance(body.get("limits"), dict):
-            st["limits"] = portfolio._limits(body["limits"])
+            old, new = _roll(desk, st, book.now()), portfolio._limits(body["limits"])
+            if old.get("lock") and _looser(old, new):
+                st["next"] = {"from": day_start(desk, book.now() + 86_400_000), "limits": new}
+                return {"message": "Your rules are locked, so the looser ones apply from tomorrow. Until then the present ones stay."}
+            st["limits"] = new
+            st.pop("next", None)
         return {"message": "Saved."}
     return run(book, desk, body, go)
 

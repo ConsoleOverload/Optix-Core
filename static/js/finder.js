@@ -67,10 +67,11 @@ export function* shapes(n) {
 /**
  * The best strategies for a view.
  * ks: strikes ; price(K, c, side): what an order would pay or get per unit (null: no price) ; fee(c, q, px) and
- * endFee(c, q, value, x): charges to enter and at expiry ; lot ; risk: most that may be lost ; funds: buying power
+ * endFee(c, q, value, x): charges to enter and at expiry ; both: the view has two sides (a big move either
+ * way), and a strategy has to pay on each of them ; lot ; risk: most that may be lost ; funds: buying power
  * Returns { best: [...], tried, p, least: smallest loss any strategy could be sized to }.
  */
-export function search({ S0, vol, T, r = 0, ks, inside, sure, price, fee, endFee = () => 0, lot, risk, funds = Infinity, top = 5 }) {
+export function search({ S0, vol, T, r = 0, ks, inside, sure, price, fee, endFee = () => 0, both = false, lot, risk, funds = Infinity, top = 5 }) {
   const { pts, p } = odds(S0, vol, T, r, inside, sure), n = ks.length;
   const buy = {}, sell = {}, worth = {};
   for (const c of ['C', 'P']) {
@@ -98,7 +99,7 @@ export function search({ S0, vol, T, r = 0, ks, inside, sure, price, fee, endFee
     while (lots > 0 && loss(lots * lot) > risk) lots--;
     if (!lots) continue;
     const q = lots * lot, paid = charges(q);
-    let mine = 0, market = 0, grow = 0, winMine = 0, winMarket = 0, right = 0, inView = 0;
+    let mine = 0, market = 0, grow = 0, winMine = 0, winMarket = 0, up = 0, down = 0, inView = 0;
     for (let k = 0; k < NODES; k++) {
       const o = pts[k];
       let v = -cost;
@@ -107,11 +108,12 @@ export function search({ S0, vol, T, r = 0, ks, inside, sure, price, fee, endFee
       mine += o.v * v; market += o.m * v;
       grow += o.v * Math.log(Math.max(0.05, 1 + 0.5 * v / risk));      // rewards gains that come often over rare large ones
       if (v > 0) { winMine += o.v; winMarket += o.m; }
-      if (o.is) { right += o.m * v; inView += o.m; }
+      if (o.is) { if (o.x > S0) up += o.m * v; else down += o.m * v; inView += o.m; }
     }
-    if (mine <= 0) continue;
+    const right = up + down;
+    if (mine <= 0 || right <= 0 || (both && (up <= 0 || down <= 0))) continue;
     found.push({ type, lots, q, cost: cost * q, fees: paid, maxLoss: loss(q), maxProfit: high > 1e6 * S0 || (type === 'call' || type === 'straddle' || type === 'strangle') ? Infinity : high * q - paid,
-      mine, market, winMine, winMarket, right: inView ? right / inView : null, score: grow, legs: legs.map(([i, c, s], k) => ({ K: ks[i], c, s: Math.sign(s), n: Math.abs(s), e: e[k] })) });
+      mine, market, winMine, winMarket, right: right / inView, score: grow, legs: legs.map(([i, c, s], k) => ({ K: ks[i], c, s: Math.sign(s), n: Math.abs(s), e: e[k] })) });
   }
   found.sort((a, b) => b.score - a.score);
   const best = [], kinds = new Map();
@@ -202,7 +204,7 @@ export async function open() {
         const at = ch.rows.findIndex(r => r.k === ch.atm_strike), ks = ch.rows.slice(Math.max(0, at - 16), at + 17).map(r => r.k);
         // where the exchange quotes prices, a strike without a quote on that side cannot be traded on it
         const price = (K, c, side) => { const p = estFill(u, K, c, code, e.ts, side); return !p || (quoted && p.basis !== (side > 0 ? 'ask' : 'bid')) ? null : p.px; };
-        const base = { S0, vol, T, r: RATE[dk], ks, inside, price, fee: (c, q, p) => orderFee(dk, u, c, q, p, S0), endFee: endFee(dk, u), lot: lotOf(u), risk, funds: st.cash - margin(st.pos) };
+        const base = { S0, vol, T, r: RATE[dk], ks, inside, price, fee: (c, q, p) => orderFee(dk, u, c, q, p, S0), endFee: endFee(dk, u), both: v === 'move', lot: lotOf(u), risk, funds: st.cash - margin(st.pos) };
         const { p } = odds(S0, vol, T, RATE[dk], inside, 0.5);
         if (!st0.sureSet) f('fiSure').value = Math.round(Math.min(0.92, p + (1 - p) * 0.35) * 100);
         const sure = +f('fiSure').value / 100;

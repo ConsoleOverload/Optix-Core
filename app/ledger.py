@@ -16,6 +16,7 @@ import hashlib
 import html
 import json
 import secrets
+import time
 from typing import Dict, List, Optional
 
 from . import config, db, expiry
@@ -185,11 +186,13 @@ def share(user_id: int, name: str, detail: bool) -> None:
     with db.tx() as c:
         c.execute("INSERT INTO proofs(user_id, token, name, detail, created_at) VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, detail=excluded.detail",
                   (user_id, secrets.token_urlsafe(18), name, int(detail), db.now()))
+    _pages.clear()
 
 
 def unshare(user_id: int) -> None:
     with db.tx() as c:
         c.execute("DELETE FROM proofs WHERE user_id=?", (user_id,))
+    _pages.clear()
 
 
 def overview(user_id: int) -> dict:
@@ -226,7 +229,23 @@ def _chart(curve: List[tuple]) -> str:
             f'<line x1="8" x2="{W - 8}" y1="{Y(0):.1f}" y2="{Y(0):.1f}" stroke="var(--line-2)"/><path d="{d}" fill="none" stroke="var(--c1)" stroke-width="2"/></svg>')
 
 
+_pages: Dict[str, tuple] = {}      # token -> (built at, page): anyone can ask for a page, so building it is limited
+
+
 def public_page(token: str) -> Optional[str]:
+    """The shared page, at most 20 seconds old."""
+    now, old = time.monotonic(), _pages.get(token)
+    if old and now - old[0] < 20:
+        return old[1]
+    page = _build_page(token)
+    if page:
+        if len(_pages) > 500:
+            _pages.clear()
+        _pages[token] = (now, page)
+    return page
+
+
+def _build_page(token: str) -> Optional[str]:
     """The shared page: plain HTML without scripts. It never names the account, and shows amounts only as a
     share of the starting capital."""
     o = _owner(token)

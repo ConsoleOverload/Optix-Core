@@ -193,9 +193,14 @@ def _order(raw: dict, desk: str) -> dict:
 
 
 def _limits(raw) -> dict:
-    """The user's own risk rules: most to lose on one trade, and in one day."""
+    """The user's own risk rules: most to lose on one trade and in one day; orders a day (count); minutes to
+    wait after a losing trade (pause); and lock: rules can be tightened at once but loosened only from tomorrow."""
     raw = raw if isinstance(raw, dict) else {}
-    return {k: v for k in ("trade", "day") if (v := _level(raw.get(k), "limit")) is not None}
+    out = {k: v for k in ("trade", "day") if (v := _level(raw.get(k), "limit")) is not None}
+    out.update({k: v for k, hi in (("count", 1000), ("pause", 1440)) if (v := _int(raw.get(k), k, hi))})
+    if raw.get("lock") is True:
+        out["lock"] = True
+    return out
 
 
 def _alert(raw: dict, desk: str) -> dict:

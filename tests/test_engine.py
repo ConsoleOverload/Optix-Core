@@ -14,7 +14,7 @@ from unittest import mock
 
 from tests.support import put, stored  # first: sets up the test database
 
-from app import assets, auth, costs, db, desk, engine, expiry, market, net, portfolio, shared  # noqa: E402
+from app import assets, auth, bs, costs, db, desk, engine, expiry, gamma, market, net, portfolio, shared  # noqa: E402
 from app.instruments import BY_SYM  # noqa: E402
 from app.providers import crypto, nse, yahoo  # noqa: E402
 from tests.test_hardening import HOST, call, post  # noqa: E402
@@ -289,6 +289,43 @@ class Sync(unittest.TestCase):
         old = note(h, "again")                              # this browser is behind by an edit: it gets everything
         self.assertEqual(([x.get("note") for x in old["journal"]], "edit" in old), ([None, "again"], False))
         self.assertEqual([x.get("note") for x in stored(uid, "GL")["journal"]], [None, "again"])
+
+
+class Gamma(unittest.TestCase):
+    CODE = "2030-01-01"
+
+    def rows(self, calls, puts):
+        return {float(k): {"C": {"iv": 20.0, "oi": calls.get(k, 0)}, "P": {"iv": 22.0, "oi": puts.get(k, 0)}} for k in range(90, 111)}
+
+    def exposure(self, calls, puts, spot=100.0):
+        with mock.patch.object(gamma, "_quotes", return_value=(spot, self.rows(calls, puts), 5)), mock.patch.object(market, "_lot", return_value=10), \
+             mock.patch.object(expiry, "now_ms", return_value=expiry.nse_ts(dt.date(2029, 12, 1))):
+            return gamma.exposure(BY_SYM["NIFTY"], self.CODE)
+
+    def test_exposure_matches_black_scholes(self):
+        d = self.exposure({105: 7, 100: 1, 98: 1}, {})
+        T = bs.years_to(expiry.nse_ts(dt.date(2030, 1, 1)), expiry.nse_ts(dt.date(2029, 12, 1)))
+        want = bs.greeks(100, 105, T, .20, "C")["gamma"] * 7 * 10 * 100 * 100 * .01
+        self.assertAlmostEqual(next(x["c"] for x in d["strikes"] if x["k"] == 105), want, places=1)
+        self.assertEqual((d["call_wall"], d["put_wall"], d["flip"], d["net"] > 0), (105, None, None, True))
+
+    def test_the_sign_changes_at_the_flip_level(self):
+        calls, puts = {104: 100, 105: 100, 100: 1}, {96: 100, 95: 100}
+        f = self.exposure(calls, puts)["flip"]
+        self.assertTrue(98 < f < 102)
+        self.assertTrue(self.exposure(calls, puts, f - .5)["net"] < 0 < self.exposure(calls, puts, f + .5)["net"])
+        self.assertGreater(self.exposure(calls, puts)["skew"]["gap"], 0)
+
+    def test_what_cannot_be_known_is_said(self):
+        shared.GAMMA.clear()
+        get = lambda q: call("GET", "/api/gamma", query=q)
+        self.assertEqual([get(q)[0] for q in ("sym=NIFTY", "sym=NOPE&expiry=2030-01-01", "sym=NIFTY&expiry=2030-99-99", "sym=NIFTY&expiry=junk")], [422, 404, 422, 422])
+        s, _, b = get("sym=XAUUSD&expiry=2030-01-04")
+        self.assertEqual((s, b"unknown" in b), (503, True))
+        with mock.patch.object(nse, "chain", side_effect=net.UpstreamError("down")):
+            self.assertEqual(get("sym=NIFTY&expiry=2030-01-01")[0], 503)
+        with self.assertRaises(market.NoData):
+            self.exposure({100: 1}, {})
 
 
 class HeldStrikes(unittest.TestCase):

@@ -26,10 +26,12 @@ from . import bs, costs, db, desk, engine, expiry, market, portfolio, tape
 from .instruments import Instrument, resolve
 from .net import CACHE, safe_error
 from .providers import crypto, yahoo
+from .security import RateLimiter
 
 MINUTE, DAY = 60_000, 86_400_000
 MAX_TRIES, MAX_SAVES, KEEP_SESSIONS = 8, 80, 12
 OLD_QUOTE = 5 * MINUTE      # a recorded quote older than this (the server was off) is shown but not traded on
+STARTS = RateLimiter(40, 600)      # per user: each new day costs a few requests to Yahoo or Bybit
 _locks = [threading.Lock() for _ in range(32)]
 
 
@@ -236,6 +238,9 @@ class Book:
     def trade(self, _desk: str, trade_id: int, t1: int) -> Optional[tuple]:
         return next(((n, dict(j)) for n, j in enumerate(self.a["journal"], 1) if j["id"] == trade_id and j["t1"] == t1), None)
 
+    def trades_since(self, _desk: str, t: int) -> List[dict]:
+        return [j for j in self.a["journal"] if j["t1"] >= t]
+
     def closed_since(self, _desk: str, t: int) -> float:
         return sum(j["pl"] for j in self.a["journal"] if j["t1"] >= t)
 
@@ -323,7 +328,7 @@ class Book:
             self.s["days"].append(nxt)
         a, a["d"] = self.a, self.s["days"].index(nxt)
         day = self.day()
-        a["now"] = day.start
+        a["now"] = day.first - MINUTE      # older sessions have coarser bars: the first price can come minutes after the open
         self._save(-1)
         return self.advance(day.first)
 
@@ -347,7 +352,7 @@ class Book:
         new = {"now": at, "d": d, "from": [s["cur"], max(t, at)], "eq": a["eq"], "saves": saves,
                "st": {**copy.deepcopy(core), "notices": [x for x in a["st"]["notices"] if x["ts"] <= at], "jv": number * 1_000_000, "ev": number * 1_000_000},
                "journal": copy.deepcopy(a["journal"][:n]), "equity": [e for e in a["equity"] if e["t"] <= at], "acts": [x for x in a["acts"] if before(x)]}
-        new["st"].update(en=len(new["equity"]), et=new["equity"][-1]["t"] if new["equity"] else 0)
+        new["st"].update(jn=len(new["journal"]), en=len(new["equity"]), et=new["equity"][-1]["t"] if new["equity"] else 0)
         s["tries"].append(new)
         self.show(number)
         self.advance(t, stop=False)
@@ -472,6 +477,8 @@ def start(user_id: int, body: dict) -> str:
     inst = resolve(str(body.get("sym") or "")[:32])
     if not inst:
         raise desk.Refused("Choose an instrument.")
+    if STARTS.hit(str(user_id)):
+        raise desk.Refused("You have started many sessions in a short time. Wait a few minutes.")
     pick = next((d for d in available(inst) if d["day"] == body.get("day")), None)
     if not pick:
         raise desk.Refused("That day cannot be replayed. Choose another one.")
@@ -484,7 +491,7 @@ def start(user_id: int, body: dict) -> str:
         pass
     own = portfolio.current(user_id, inst.desk)
     st = {k: v for k, v in portfolio.fresh_state(inst.desk).items() if k not in ("journal", "equity")}
-    st.update(cash=own["start"], start=own["start"], costs=own["costs"], limits=own["limits"])
+    st.update(cash=own["start"], start=own["start"], costs=own["costs"], limits={k: v for k, v in own["limits"].items() if k != "lock"})
     s = {"sym": inst.sym, "desk": inst.desk, "days": [[pick["day"], pick["src"]]], "cur": 0, "done": False,
          "tries": [{"now": now, "d": 0, "from": None, "eq": st["cash"], "st": st, "journal": [], "equity": [], "saves": [], "acts": []}]}
     book = Book(s)

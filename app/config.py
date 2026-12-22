@@ -105,7 +105,7 @@ FEATURES = {
 
 # The tape: option chains kept once a minute during market hours, so that a session can be replayed later
 # with its real quotes. TAPE_SYMBOLS are fetched for it even when nobody is looking; every other NSE chain
-# that somebody looks at is kept on the way. About 1 MB a day per expiry.
+# that somebody looks at is kept on the way. About 1.4 MB a day per expiry.
 TAPE = env_bool("FEATURE_TAPE", True)
 TAPE_DB = Path(os.getenv("TAPE_DB", str(DB_PATH.with_name("tape.db"))))
 TAPE_SYMBOLS = [s.strip() for s in os.getenv("TAPE_SYMBOLS", "NIFTY,BANKNIFTY").split(",") if s.strip()]

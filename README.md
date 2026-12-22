@@ -21,6 +21,7 @@ The app has four views, reached from the top bar (or the bottom bar on a phone):
   - **Probability of profit** estimates the chance of ending with any profit at expiry, assuming the underlying moves as its at-the-money implied volatility suggests.
   - The **What if** sliders under the payoff chart change the date, price and volatility, and show the estimated P&L in that scenario.
   - The chain's **OI** view shows open interest by strike, the put-call ratio, max pain, and (for NSE) the day's change. The totals cover every listed strike.
+  - The **Gamma** view estimates where option dealers' hedging would hold the price or push it: exposure by strike, flip level, call and put walls, plus skew and volatility by expiry. It assumes dealers hold the calls and are short the puts, which nobody can verify from public data.
   - Orders with more than one leg open a review before they are placed.
   - SOL, BTC, ETH and gold also have a separate **Perpetual** tab, with 2x to 50x leverage.
   - The **INR desk** / **USD desk** button jumps to the other desk and returns to the instrument you last used there.
@@ -40,7 +41,7 @@ The app has four views, reached from the top bar (or the bottom bar on a phone):
   - scenario analysis that reprices your open positions for price and volatility moves
 - **Journal:** every closed, stopped, targeted or expiry-settled trade. **Review** explains one trade in plain words. You can search, filter, sort, add notes, and export the filtered rows to Excel.
 
-**Risk rules** (account menu) are your own limits: the most to lose on one trade, and in one day. The server refuses new trades that break them, never exits.
+**Risk rules** (account menu) are your own limits: the most to lose on one trade and in one day, orders a day, and a pause after a losing trade. The server refuses new trades that break them, never exits. **Lock** them and they can be tightened at once but loosened only from tomorrow; clearing the journal or resetting the desk is refused meanwhile.
 
 INR (NSE/BSE) and USD (crypto and gold) are separate desks with separate cash. They are never converted or added together.
 
@@ -190,7 +191,7 @@ All variables are optional; see `.env.example`. Copy it to `.env` to use it.
 | `FEATURE_REPLAY` / `FEATURE_FINDER` / `FEATURE_PROOF` | 1 | Set to 0 to switch off the Time Machine, the Strategy Finder or the track record |
 | `FEATURE_TAPE` | 1 | Record option chains in market hours for the Time Machine |
 | `TAPE_SYMBOLS` | `NIFTY,BANKNIFTY` | Recorded every minute even when nobody is looking (about 4 requests a minute to NSE) |
-| `TAPE_DAYS` / `TAPE_DB` | 45 / `data/tape.db` | How long recordings are kept, and where. Allow about 1 MB a day per expiry |
+| `TAPE_DAYS` / `TAPE_DB` | 45 / `data/tape.db` | How long recordings are kept, and where. Allow about 1.4 MB a day per expiry |
 | `WARM_SYMBOLS` | `NIFTY,BANKNIFTY,BTC` | Chains loaded when the server starts, so the first page opens at once |
 | `DISABLE_NSE` / `DISABLE_BINANCE` | 0 | Skip an upstream that is blocked on your network |
 | `EXTRA_NSE_HOLIDAYS` | empty | Extra holidays (YYYY-MM-DD) for the offline expiry calendar |
@@ -240,6 +241,7 @@ app/market.py           unified chain/spot service, live-then-model fallback, se
 app/desk.py             orders, exits, risk rules and desk settings, all priced and checked on the server
 app/shared.py           finished chain answers, built once and shared by every viewer
 app/replay.py tape.py   the Time Machine, and the recorder it can replay
+app/gamma.py            dealer gamma, walls, skew and term structure
 app/ledger.py           the sealed trade ledger, its audit and the public page
 app/migrate.py          upgrades an older database, after copying it
 app/engine.py           stop-losses, targets, limit orders and alerts, checked on the server
@@ -265,13 +267,14 @@ static/js/              native ES modules, no build step:
   costs.js coach.js alerts.js   charges, the trade coach, the Alerts tab
   account.js manage.js watchlist.js   the Account page, "More…" on a position, the watchlist
   portfolio.js analytics.js journal.js charts.js          other views and the SVG charts
-  replay.js finder.js proof.js   Time Machine, Strategy Finder, track record
+  replay.js finder.js proof.js gamma.js   Time Machine, Strategy Finder, track record, Gamma view
+deploy/                 set-up script for a server, and a check that the exchanges answer from it
 bench/                  speed measurements on synthetic data
 tests/                  offline tests, test_*.py and frontend.test.mjs; run on GitHub by .github/workflows/tests.yml
 ```
 
 API endpoints:
-- **Market data (public, no login):** `GET /api/config`, `GET /api/instruments`, `GET /api/chain?sym=RELIANCE&expiry=2026-12-29`, `GET /api/quote?sym=SOL`, `GET /api/health`
+- **Market data (public, no login):** `GET /api/config`, `GET /api/instruments`, `GET /api/chain?sym=RELIANCE&expiry=2026-12-29`, `GET /api/quote?sym=SOL`, `GET /api/gamma?sym=NIFTY&expiry=2026-12-29`, `GET /api/term?sym=NIFTY`, `GET /api/health`
   - A chain response carries `feed` (`live`/`model`/`stale`), `data_time`, `session` and `methods`.
   - Each cell carries a `src` that says whether its mark, IV and Greeks came from the exchange or from the model.
 - **Accounts:** `POST /api/auth/{signup,login,guest,reset,logout,upgrade}`, `GET /api/auth/me`, `GET /api/account`, `GET /api/account/export`, `POST /api/account/{profile,password,recovery,two-step/start,two-step/enable,two-step/disable,sessions/end,delete}`
@@ -293,10 +296,25 @@ The first start after an update brings an older database up to date. It is copie
 
 Run one server process per database. Trades stay correct with more than one, but each would run its own background checks.
 
+### Putting it online
+
+It needs a machine that is always on and keeps its disk: the server checks stops around the clock and stores accounts in SQLite. Hosts that sleep or wipe the disk (Render's free plan) or run only during requests (Vercel) do not fit. Front end and back end belong together: the page is about 93 KB once, then cached for good.
+
+On a fresh Ubuntu server with a domain name pointing at it (free ones: duckdns.org), with ports 80 and 443 open:
+
+```bash
+git clone https://github.com/ConsoleOverload/Optix-Core.git
+sudo bash Optix-Core/deploy/setup.sh your-name.duckdns.org
+```
+
+This sets up HTTPS, automatic restarts and nightly backups (14 are kept, on the same machine). Run it again to update. `deploy/check_feeds.py` shows whether the exchanges answer from there: NSE refuses some cloud providers, and then its instruments show model prices.
+
+Before opening it to the public, read NSE's terms: its website data is not licensed for redistribution.
+
 ## Limitations
 
 - Charges are estimates. Order size against the available quantity, perpetual funding, income tax and physical settlement of stock options are not modelled.
-- Margin is an approximation of SPAN-style margin, not exchange-exact.
+- Margin is an approximation of SPAN-style margin, not exchange-exact. On expiry day, NSE and BSE options get no relief for a position in a later expiry, as SEBI requires.
 - NSE may block automated access at times. When it does, NSE names fall back to model prices, which are clearly labelled.
 - Market sessions are judged by the regular schedule (09:15–15:30 IST, Mon–Fri, fixed national holidays). Other exchange holidays are reflected in NSE's expiry list but not in the "market open" label.
 - The optional chart panel is TradingView's third-party widget. Its prices can differ from the desk's feed. TradingView does not allow NSE or Gift Nifty charts on other sites, so those open on tradingview.com; BSE charts show daily or longer candles only.

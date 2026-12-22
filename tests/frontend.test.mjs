@@ -282,7 +282,8 @@ test('at fair prices nothing has an edge without a view, and a gap costs exactly
 test('every suggestion keeps to the risk limit, checked independently', () => {
   for (const [name, inside, kinds] of [['up', x => x >= 103, ['bull_call', 'call', 'bull_put', 'call_fly']], ['down', x => x <= 97, ['bear_put', 'put', 'bear_call', 'put_fly']],
     ['range', x => x > 96 && x < 104, ['condor', 'fly', 'call_fly', 'put_fly']], ['move', x => Math.abs(x - 100) > 7, ['straddle', 'strangle']]]) {
-    const r = finder.search(flat({ inside, sure: 0.8, gap: 0.01, fee: () => 0.2, endFee: () => 0.1 }));
+    const r = finder.search(flat({ inside, sure: 0.8, gap: 0.01, fee: () => 0.2, endFee: () => 0.1, both: name === 'move' }));
+    if (name === 'move') assert.ok(r.best.every(x => ['straddle', 'strangle'].includes(x.type)), r.best.map(x => x.type).join());
     assert.ok(r.tried > 1000 && r.best.length, `${name} ${r.tried}`);
     assert.ok(kinds.includes(r.best[0].type), `${name}: ${r.best[0].type}`);
     assert.equal(new Set(r.best.map(x => x.type)).size, r.best.length);
@@ -307,4 +308,18 @@ test('a view in words', () => {
   assert.deepEqual(p('falls 2% risking 10k'), { risk: 10000, view: 'below', a: 24500 });
   assert.deepEqual(p('I am bearish'), { view: 'below', a: 25000 });
   assert.deepEqual([p('a big move').view, p('sideways').view, p('24800-25200').view, p('hello').view], ['move', 'between', 'between', undefined]);
+});
+
+test('delta and gamma add up to the price movement', () => {
+  const day = 864e5, exp = Date.UTC(2026, 11, 29, 10);
+  const a = attribute({ c: 'C', K: 25000, q: 65, e: 100, x: 300, pl: 13000, fee: 0, exp: '2026-12-29', s0: 25000, s1: 25300, iv0: 12, iv1: 12, t0: exp - 7 * day, t1: exp - 6 * day }, 'IN');
+  near(a.delta + a.gamma, a.dir, 1e-6);
+  assert.ok(a.gamma > 0 && a.delta > a.gamma);             // a bought option gains exposure as it goes the right way
+  near(a.dir + a.time + a.vol + a.other + a.fee, 13000, 1e-6);
+});
+test('the ticket knows that calendars get no relief on expiry day', () => {
+  const today = new Date(Date.now() + 198e5).toISOString().slice(0, 10), ts = Date.parse(today + 'T10:00:00Z'), p = { u: 'NIFTY', c: 'C', K: 25000, e: 50 };
+  Object.assign(S, { inst: { NIFTY: { desk: 'IN' } }, spot: { NIFTY: 25000 }, perp: {} });
+  assert.equal(margin([{ ...p, q: -65, expTs: ts + 864e5 }, { ...p, q: 65, expTs: ts + 7 * 864e5 }]), 0);
+  assert.equal(margin([{ ...p, q: -65, expTs: ts }, { ...p, q: 65, expTs: ts + 7 * 864e5 }]), 0.15 * 65 * 25000);
 });

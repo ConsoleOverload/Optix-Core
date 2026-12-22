@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 from fastapi import Request, Response
 
-from . import config, db
+from . import config, db, ledger
 from .security import RateLimiter
 
 COOKIE = "pd_session"
@@ -351,6 +351,7 @@ def delete_account(user_id: int, password: str, confirmation: str, ip: str) -> N
         confirm(user_id, password, ip)
     with db.tx() as c:      # desks, sessions and activity go with it (ON DELETE CASCADE)
         c.execute("DELETE FROM users WHERE id=?", (user_id,))
+    ledger._pages.clear()
 
 
 def purge_guests() -> int:

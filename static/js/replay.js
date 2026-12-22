@@ -39,7 +39,8 @@ function ask() {
 function take(d, whole = false) {
   const old = S.replay, r = d.replay;
   if (!whole && old && r.cur === old.cur && r.now < old.now) return false;      // overtaken by a later answer
-  S.replay = { ...r, path: whole || !old ? r.path : old.path.concat(r.path) };
+  const last = old && old.path.length ? old.path[old.path.length - 1][0] : 0;      // answers can overlap
+  S.replay = { ...r, path: whole || !old ? r.path : old.path.concat(r.path.filter(p => p[0] > last)) };
   setClock(r.now);
   const before = S.pf[r.desk];
   if (d.state) adopt(r.desk, d.state);
@@ -53,9 +54,16 @@ function take(d, whole = false) {
   return whole || before.rev !== S.pf[r.desk].rev ? 'desk' : 'prices';
 }
 
-/** Move the clock or change attempt, and show the result. */
-async function go(what, body = {}, whole = false) {
-  if (busy || !S.replay) return null;
+let line = Promise.resolve();
+/** Move the clock or change attempt, and show the result. One at a time: what the user asks for waits its
+ *  turn, a tick of the running clock is skipped instead. */
+async function go(what, body = {}, whole = false, tick = false) {
+  if (tick && busy) return null;
+  const turn = line;
+  let done;
+  line = new Promise(r => { done = r; });
+  await turn;
+  if (!S.replay || (tick && !playing)) { done(); return null; }
   busy = true;
   try {
     const d = await api('POST', '/api/replay/' + what, { ...ask(), ...(whole ? { p: 0, h: '' } : {}), ...body });
@@ -77,7 +85,7 @@ async function go(what, body = {}, whole = false) {
     pause();
     toast(e.message, { kind: 'warn' });
     return null;
-  } finally { busy = false; }
+  } finally { busy = false; done(); }
 }
 
 /** Chains for the rest of the app (market.js), at the present minute of the session. */
@@ -195,8 +203,8 @@ export async function open() {
 function play() {
   if (S.replay.over) return;
   pause();
-  playing = setInterval(() => { if (!document.hidden) go('advance', { by: speed }); }, 1000);
-  go('advance', { by: speed });
+  playing = setInterval(() => { if (!document.hidden) go('advance', { by: speed }, false, true); }, 1000);
+  go('advance', { by: speed }, false, true);
   draw();
 }
 function pause() {

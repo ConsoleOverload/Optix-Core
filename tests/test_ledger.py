@@ -205,6 +205,17 @@ class PublicPage(unittest.TestCase):
         self.assertEqual((self.page(a)[0], self.page("/p/x" * 40)[0], self.page("/p/")[0]), (404, 404, 404))
         self.assertNotEqual(self.send(on=True)[2]["link"]["path"], a)
 
+    def test_visitors_cannot_make_the_server_work_hard(self):
+        path = self.send(on=True)[2]["link"]["path"]
+        with mock.patch.object(ledger, "_build_page", wraps=ledger._build_page) as b:
+            for _ in range(20):
+                self.assertEqual(self.page(path)[0], 200)
+            self.assertEqual(b.call_count, 1)
+            self.send(on=True, name="New name")
+            self.assertIn(b"New name", self.page(path)[2])
+        auth.delete_account(self.uid, "copper kettle moon", "DELETE", "1.1.1.1")
+        self.assertEqual(self.page(path)[0], 404)
+
     def test_who_may_share(self):
         self.assertEqual(post("/api/proof", {"on": True})[0], 401)
         self.assertEqual(call("POST", "/api/proof", {**SAME, **self.ck, "origin": "http://evil.example"}, b"{}")[0], 403)

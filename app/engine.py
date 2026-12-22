@@ -208,12 +208,21 @@ def triggered(desk: str, w: dict, px: Prices) -> bool:
 
 
 # ------------------------------------------------------------------ acting on a desk
-def margin(pos: List[dict], spots: Dict[str, float], perps: Optional[Dict[str, float]] = None) -> float:
+def _expires_today(p: dict, now: int) -> bool:
+    ist = 19_800_000
+    return bool(now and p.get("expTs")) and (p["expTs"] + ist) // 86_400_000 == (now + ist) // 86_400_000 and expiry.code_to_ts(str(p.get("exp")), "IN") == p["expTs"]
+
+
+def margin(pos: List[dict], spots: Dict[str, float], perps: Optional[Dict[str, float]] = None, now: int = 0) -> float:
     """Same estimate as the browser's (static/js/pricing.js). Perpetuals: current value / leverage
-    (entry value while the mark is unknown)."""
+    (entry value while the mark is unknown). On their expiry day NSE and BSE give options no relief for a
+    position in a later expiry (SEBI, since February 2025), so those are margined on their own."""
     m = sum(abs(p["q"]) * ((perps or {}).get(p["u"]) or p["e"]) / (p.get("lev") or 5) for p in pos if p["c"] == "F")
-    for u in {p["u"] for p in pos if p["c"] != "F"}:
-        ps = [p for p in pos if p["u"] == u and p["c"] != "F"]
+    groups: Dict[tuple, List[dict]] = {}
+    for p in pos:
+        if p["c"] != "F":
+            groups.setdefault((p["u"], _expires_today(p, now)), []).append(p)
+    for (u, _), ps in groups.items():
         if not any(p["q"] < 0 for p in ps):
             continue
         S = spots.get(u) or max(p["K"] for p in ps)
@@ -327,7 +336,7 @@ def act(desk: str, st: dict, px: Prices) -> List[dict]:
         if q.iv:
             np["iv0"] = q.iv
         cost = 0.0 if o["c"] == "F" else o["q"] * x
-        if st["cash"] - cost - fee - margin(st["pos"] + [np], px.spots(), {u: t["mark"] for u, t in px.perps.items()}) < 0:
+        if st["cash"] - cost - fee - margin(st["pos"] + [np], px.spots(), {u: t["mark"] for u, t in px.perps.items()}, now) < 0:
             note("rejected", f"Limit order for {_name(o)} cancelled: not enough virtual funds when it triggered.")
             continue
         st["cash"] -= cost + fee

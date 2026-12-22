@@ -25,7 +25,7 @@ function expiryTs(code, dk) {
  */
 export function attribute(j, dk) {
   const fee = j.fee || 0, gross = j.pl + fee;
-  if (j.c === 'F') return { dir: gross, time: 0, vol: 0, other: 0, fee: -fee, gross, net: j.pl };
+  if (j.c === 'F') return { delta: gross, gamma: 0, dir: gross, time: 0, vol: 0, other: 0, fee: -fee, gross, net: j.pl };
   const ts = expiryTs(j.exp, dk);
   if (!(j.s0 > 0 && j.iv0 > 0 && j.s1 > 0 && ts && j.t0 > 0)) return null;
   const iv1 = j.iv1 > 0 ? j.iv1 : j.iv0;      // settled at expiry: volatility no longer matters
@@ -39,12 +39,13 @@ export function attribute(j, dk) {
   const dir = avg(f['100'] - f['000'], f['110'] - f['010'], f['101'] - f['001'], f['111'] - f['011']);
   const time = avg(f['010'] - f['000'], f['110'] - f['100'], f['011'] - f['001'], f['111'] - f['101']);
   const vol = avg(f['001'] - f['000'], f['101'] - f['100'], f['011'] - f['010'], f['111'] - f['110']);
-  return { dir, time, vol, other: gross - dir - time - vol, fee: -fee, gross, net: j.pl };
+  const delta = j.q * (j.s1 - j.s0) * bs(j.s0, j.K, j.c, (ts - j.t0) / YEAR_MS, j.iv0 / 100, RATE[dk]).delta;      // had the option kept the delta it was bought with
+  return { delta, gamma: dir - delta, dir, time, vol, other: gross - dir - time - vol, fee: -fee, gross, net: j.pl };
 }
 
 const sum = (list, k) => list.reduce((a, x) => a + x[k], 0);
 export function combine(list) {
-  return Object.fromEntries(['dir', 'time', 'vol', 'other', 'fee', 'gross', 'net'].map(k => [k, sum(list, k)]));
+  return Object.fromEntries(['delta', 'gamma', 'dir', 'time', 'vol', 'other', 'fee', 'gross', 'net'].map(k => [k, sum(list, k)]));
 }
 
 /** One or two sentences on what decided the result, and what to take from it. */
@@ -68,6 +69,9 @@ export function verdict(a, legs, dk) {
   }[k];
   return { text, lesson };
 }
+
+/** The price movement split into the exposure at entry (delta) and how it changed on the way (gamma). */
+export const splitWords = (a, dk) => `Of the price movement, ${money(a.delta, dk, { sign: true })} came from the exposure you entered with (delta) and ${money(a.gamma, dk, { sign: true })} from that exposure changing as the price moved (gamma).`;
 
 /** Closed trades grouped into the strategies they were opened as. */
 export function strategies(journal) {
@@ -99,7 +103,7 @@ export function openReview(dk, j) {
       ${open ? `<p class="faint">${open} leg${open > 1 ? 's' : ''} of this strategy ${open > 1 ? 'are' : 'is'} still open, so this is not the final result.</p>` : ''}
       ${says ? `<p class="rv-say">${esc(says.text)}</p>${says.lesson ? `<p class="rv-lesson">${esc(says.lesson)}</p>` : ''}
         <h3 class="eyebrow mt">Where the result came from</h3><div class="chart-box" id="rvChart"></div>
-        <p class="faint">Estimated with Black-Scholes from the price and implied volatility recorded when you opened and closed. The parts add up to your result.</p>`
+        ${Math.abs(a.gamma) >= 0.5 ? `<p>${splitWords(a, dk)}</p>` : ''}<p class="faint">Estimated with Black-Scholes from the price and implied volatility recorded when you opened and closed. The parts add up to your result.</p>`
       : '<p>This trade was opened before the trade coach was added, so the prices and volatility it needs were not recorded. New trades can be reviewed in full.</p>'}
       ${legs.length > 1 ? `<table class="tbl mt"><thead><tr><th class="l">Leg</th><th>P&amp;L</th></tr></thead><tbody>${legs.map(x =>
         `<tr><td class="l">${x.q > 0 ? 'Bought' : 'Sold'} ${esc(contract(x))} ${x.exp && x.c !== 'F' ? `<span class="pill">${esc(shortDate(x.exp))}</span>` : ''}</td><td class="${tone(x.pl)}">${money(x.pl, dk, { sign: true })}</td></tr>`).join('')}</tbody></table>` : ''}`,

@@ -35,6 +35,8 @@ def minutes(ticker, start, end):
 
 
 class Practice(unittest.TestCase):
+    _real_minutes = staticmethod(yahoo.minutes)
+
     def setUp(self):
         db.init()
         self.uid = auth.create_guest()["id"]
@@ -81,6 +83,16 @@ class Practice(unittest.TestCase):
         chart = {"timestamp": [s, s + 60, s + 10 ** 6], "indicators": {"quote": [{"close": [1.0, None, 99.0]}]}}
         with mock.patch.object(yahoo, "_chart", return_value=chart):
             self.assertEqual(yahoo._bars("X", at(9, 15), at(15, 30), "1m"), [(at(9, 15), 1.0), (at(9, 16), None)])
+
+    def test_the_closing_price_is_part_of_the_day(self):
+        s, real = at(9, 15) // 1000, self._real_minutes
+        chart = {"timestamp": [s, at(15, 29) // 1000], "indicators": {"quote": [{"close": [1237.4000244140625, 5.0]}]}}
+        def only_two_minutes(*_a, interval, **_k):
+            if interval == "1m":
+                raise ValueError("too old")
+            return chart
+        with mock.patch.object(yahoo, "_chart", only_two_minutes):
+            self.assertEqual(real("X", at(9, 15), at(15, 30)), [(at(9, 17), 1237.4), (at(15, 30), 5.0)])
 
     def test_no_quotes_are_made_up(self):
         for r in self.start()["chain"]["rows"]:
@@ -141,6 +153,19 @@ class Practice(unittest.TestCase):
         self.assertEqual((d["replay"]["day"], d["events"][0]["kind"]), ("2026-12-22", "stop"))
         self.assertLess(self.do("look")["state"]["journal"][0]["x"], p["e"] * 0.45)      # far below the stop, as it would have been
 
+    def test_a_position_survives_the_night_into_coarser_bars(self):
+        """Sessions older than a month have 5-minute bars: no price is known until 09:20."""
+        coarse = lambda tk, a, b: [x for x in minutes(tk, a, b) if (x[0] - a) % (5 * MIN) == 0]
+        with mock.patch.object(yahoo, "minutes", coarse):
+            self.start(D1, "15:00")
+            self.order({"K": 24500, "exp": "2026-12-29"})
+            self.do("advance", by=999)
+            d = self.do("next-day")
+            self.assertEqual((d["replay"]["now"], len(d["state"]["pos"])), (at(9, 20), 1))
+            self.do("advance", by=30)
+            self.assertEqual(self.do("rewind", t=at(9, 30))["replay"]["now"], at(9, 30))
+            self.assertEqual(self.do("rewind", t=at(9, 20))["replay"]["now"], at(9, 20))
+
     def test_no_trading_after_the_close(self):
         self.start(when="15:29")
         self.do("advance", by=5)
@@ -177,6 +202,23 @@ class Practice(unittest.TestCase):
         self.assertRaises(portfolio.StateError, self.do, "look")
         replay.reopen(self.uid, mine["id"])
         self.do("look")
+
+    def test_clearing_the_journal_and_going_back(self):
+        self.start()
+        pid = self.order({"K": 24700})["state"]["pos"][0]["id"]
+        replay.command(self.uid, desk.exit_positions, {"desk": "IN", "ids": [pid]})
+        self.do("advance", by=5)
+        replay.command(self.uid, desk.journal, {"desk": "IN", "clear": True})
+        self.do("rewind", t=at(10, 3))
+        self.do("advance", by=1)
+        self.order({"K": 24700})
+        with replay.opened(self.uid) as b:
+            self.assertEqual(b.a["st"]["jn"], len(b.a["journal"]))
+
+    def test_starting_is_limited(self):
+        for _ in range(40):
+            replay.STARTS.hit(str(self.uid))
+        self.assertRaisesRegex(portfolio.StateError, "many sessions", self.start)
 
     def test_attempts_are_limited(self):
         self.start()

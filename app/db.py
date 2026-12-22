@@ -285,6 +285,12 @@ def journal_find(user_id: int, desk_id: str, trade_id: int, t1: int) -> Optional
     return (row["seq"], json.loads(row["data"])) if row else None
 
 
+def trades_since(user_id: int, desk_id: str, t: int) -> List[dict]:
+    """Trades closed at or after t."""
+    with tx() as c:
+        return [json.loads(r[0]) for r in c.execute("SELECT data FROM journal WHERE user_id=? AND desk=? AND t1>=? ORDER BY t1", (user_id, desk_id, t))]
+
+
 def closed_since(user_id: int, desk_id: str, t: int) -> float:
     """Total result of the trades closed at or after t."""
     with tx() as c:

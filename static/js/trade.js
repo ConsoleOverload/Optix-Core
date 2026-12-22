@@ -18,7 +18,7 @@ export function orderCheck(legs) {
   const s = S.pf[dk];
   const fills = legs.map(l => estFill(l.u, l.K, l.c, l.exp, l.expTs, l.s));
   const missing = fills.some(f => !f);
-  const add = legs.map((l, i) => ({ u: l.u, K: l.K, c: l.c, q: legQty(l), e: fills[i] ? fills[i].px : 0 }));
+  const add = legs.map((l, i) => ({ u: l.u, K: l.K, c: l.c, q: legQty(l), e: fills[i] ? fills[i].px : 0, expTs: l.expTs }));
   const cost = add.reduce((a, p) => a + p.q * p.e, 0);           // > 0 debit, < 0 credit
   const each = add.map(p => orderFee(dk, p.u, p.c, p.q, p.e, S.spot[p.u])), fees = each.reduce((a, b) => a + b, 0);
   const mNow = margin(s.pos), mAfter = margin(s.pos.concat(add));

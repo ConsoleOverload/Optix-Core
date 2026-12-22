@@ -54,7 +54,7 @@ def prev_close(ticker: str, opened: Optional[int] = None) -> Optional[float]:
             px = next((c for _, c in reversed(minutes(ticker, t * 1000, (t + 86_400) * 1000))), None)
         if px is None:
             raise ValueError(f"yahoo {ticker}: no previous close")
-        return float(px), last * 1000
+        return _clean(px), last * 1000
     key = ("yprev", ticker)
     have = CACHE.peek(key)
     ttl = 30 if have and opened and have[1][1] < opened else 900
@@ -88,12 +88,17 @@ def volatility(c: List[float]) -> Optional[float]:
     return math.sqrt(var * 252)
 
 
+def _clean(px: float) -> float:
+    """Bars come with the noise of a 32-bit float: 1237.4000244140625."""
+    return round(float(px), 2 if abs(px) >= 10 else 6)
+
+
 def _bars(ticker: str, start_ms: int, end_ms: int, interval: str) -> List[Tuple[int, Optional[float]]]:
     """[(start of the bar, ms; close or None)] of a past period. Yahoo adds a bar with the present price to
     every answer, whatever period was asked for: anything outside the period is dropped."""
     r = _chart(ticker, _past, period1=start_ms // 1000, period2=end_ms // 1000, interval=interval)
     closes = (((r.get("indicators") or {}).get("quote") or [{}])[0].get("close")) or []
-    return [(t * 1000, None if c is None else float(c)) for t, c in zip(r.get("timestamp") or [], closes) if start_ms <= t * 1000 < end_ms]
+    return [(t * 1000, None if c is None else _clean(c)) for t, c in zip(r.get("timestamp") or [], closes) if start_ms <= t * 1000 < end_ms]
 
 
 def minutes(ticker: str, start_ms: int, end_ms: int) -> List[Tuple[int, float]]:
@@ -108,7 +113,7 @@ def minutes(ticker: str, start_ms: int, end_ms: int) -> List[Tuple[int, float]]:
                 error = e
                 continue
             if bars:
-                return [(t + size, c) for t, c in bars]
+                return [(min(t + size, end_ms), c) for t, c in bars]      # the last bar is cut short by the close
     if error:
         raise error
     return []

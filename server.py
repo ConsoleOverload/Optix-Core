@@ -8,6 +8,7 @@ Market data (public, no login needed)
   GET  /api/instruments            indices, global assets and the Nifty 50, charge rates, features switched on
   GET  /api/chain?sym=&expiry=     spot, expiries and a full option chain with Greeks
   GET  /api/quote?sym=             spot (and perp mark where available)
+  GET  /api/gamma?sym=&expiry=     dealer gamma by strike, walls, flip level, skew;  /api/term?sym= volatility by expiry
   GET  /api/health                 upstream provider status
 Account (login required)
   POST /api/auth/signup|login|guest|reset|logout|upgrade,  GET /api/auth/me
@@ -210,6 +211,20 @@ async def chain(request: Request, sym: str = Query(..., max_length=32), expiry: 
         return _answer(request, await shared.CHAINS.get(inst.sym, expiry, strikes, _strikes(ks)), have)
     except market.NoData as e:
         return JSONResponse({"error": str(e), "sym": inst.sym}, status_code=503)
+
+
+@app.get("/api/gamma")
+async def gamma_exposure(request: Request, sym: str = Query(..., max_length=32), expiry: str = Query(..., min_length=10, max_length=10, pattern=r"^\d{4}-\d\d-\d\d$")):
+    """Dealer gamma by strike, flip level, walls and skew of one expiry (app/gamma.py)."""
+    try:
+        return _answer(request, await shared.GAMMA.get(_inst(sym).sym, expiry), "")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="expiry must be a date") from None
+
+
+@app.get("/api/term")
+async def term_structure(request: Request, sym: str = Query(..., max_length=32)):
+    return _answer(request, await shared.TERM.get(_inst(sym).sym), "")
 
 
 # near the top because it is asked for most often, and routes are tried in order

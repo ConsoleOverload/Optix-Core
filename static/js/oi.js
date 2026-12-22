@@ -25,6 +25,8 @@ export function strikeIndex(ks, x) {
 }
 
 let lastArgs = null;
+export const forget = () => { drawn = ''; };
+export { initOi as init, renderOi as render };
 /** ch: chain (or null while loading) ; rows: the strikes chosen in the "strikes shown" box. */
 export function renderOi(ch, rows) {
   lastArgs = [ch, rows];

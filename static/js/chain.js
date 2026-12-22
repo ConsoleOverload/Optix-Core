@@ -8,7 +8,8 @@ import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, sho
 
 let nSide = +getPref('nside', 10);
 let greeks = getPref('greeks', '0') === '1';
-let showOi = getPref('chainOi', '0') === '1';   // open interest view instead of the table
+let panel = getPref('chainPanel', 'oi');        // which view: oi | gamma
+let showOi = getPref('chainOi', '0') === '1';   // that view instead of the table
 let built = { key: '', refs: new Map(), cols: null };
 let centeredFor = '';
 let handlers = { pick: () => {}, expiry: () => {}, retry: () => {} };
@@ -32,10 +33,12 @@ const QUOTE_COLS = ['oi', 'vol', 'chg', 'iv', 'bid', 'ask', 'mark'];
 const narrow = window.matchMedia('(max-width: 860px)');
 const GREEK_COLS = ['delta', 'gamma', 'theta', 'vega', 'iv', 'mark'];
 
-let oi = null;      // the open interest view: loaded the first time it is shown
-function drawOi(ch) {
-  if (oi) { oi.renderOi(ch, ch ? visible(ch) : []); return; }
-  import('./oi.js').then(m => { if (!oi) { oi = m; m.initOi(); } if (showOi) renderChain(); });
+const views = {};      // the open interest and gamma views: each loaded the first time it is shown
+const LOAD = { oi: () => import('./oi.js'), gamma: () => import('./gamma.js') };
+function drawPanel(ch) {
+  const name = panel, v = views[name];
+  if (v) { v.render(ch, ch ? visible(ch) : []); return; }
+  LOAD[name]().then(m => { if (!views[name]) { views[name] = m; m.init(); } if (showOi && panel === name) renderChain(); });
 }
 
 export function initChain(h) {
@@ -43,13 +46,16 @@ export function initChain(h) {
   const sel = $('#strikeCount');
   sel.value = String(nSide);
   sel.addEventListener('change', () => { nSide = +sel.value; setPref('nside', nSide); centeredFor = ''; renderChain(); });
-  const setCols = (g, oi) => {
+  const setCols = (g, oi, which = panel) => {
+    if (which !== panel) { $('#oiView').innerHTML = ''; panel = which; for (const v of Object.values(views)) v.forget?.(); }
+    setPref('chainPanel', panel);
     const back = showOi && !oi;
     greeks = g; showOi = oi;
     setPref('greeks', g ? '1' : '0'); setPref('chainOi', oi ? '1' : '0');
     $('#colQuotes').setAttribute('aria-pressed', String(!g && !oi));
     $('#colGreeks').setAttribute('aria-pressed', String(g && !oi));
-    $('#colOi').setAttribute('aria-pressed', String(oi));
+    $('#colOi').setAttribute('aria-pressed', String(oi && panel === 'oi'));
+    $('#colGamma').setAttribute('aria-pressed', String(oi && panel === 'gamma'));
     $('#oiView').hidden = !oi;
     for (const id of ['#chainWrap', '#chainFoot', '#centerAtm']) $(id).hidden = oi;
     if (back) centeredFor = '';
@@ -57,7 +63,8 @@ export function initChain(h) {
   };
   $('#colQuotes').addEventListener('click', () => setCols(false, false));
   $('#colGreeks').addEventListener('click', () => setCols(true, false));
-  $('#colOi').addEventListener('click', () => setCols(greeks, true));
+  $('#colOi').addEventListener('click', () => setCols(greeks, true, 'oi'));
+  $('#colGamma').addEventListener('click', () => setCols(greeks, true, 'gamma'));
   setCols(greeks, showOi);
   let resized;
   window.addEventListener('resize', () => { clearTimeout(resized); resized = setTimeout(() => { if (showOi) renderChain(); }, 150); });
@@ -195,7 +202,7 @@ export function renderChain() {
   $('#chainSub').textContent = S.inst[u] ? `${u} · lot ${lot}` : '';
   if (showOi && (ch || !S.chainErr[u])) {
     $('#chainWrap').hidden = true; $('#oiView').hidden = false;
-    drawOi(ch);
+    drawPanel(ch);
     return;
   }
   $('#chainWrap').hidden = false;                // also in the OI view when the chain failed: it holds the retry

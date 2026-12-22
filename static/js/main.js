@@ -241,19 +241,24 @@ function costsFlow() {
 function rulesFlow() {
   const row = d => { const l = S.pf[d].limits || {}; return `<h3 class="eyebrow mt">${DESKS[d].name}</h3><div class="bracket">
       <label class="field">Most to lose on one trade<input class="input num" name="${d}trade" type="number" min="0" step="any" inputmode="decimal" value="${esc(l.trade)}" placeholder="No limit"></label>
-      <label class="field">Stop for the day after losing<input class="input num" name="${d}day" type="number" min="0" step="any" inputmode="decimal" value="${esc(l.day)}" placeholder="No limit"></label></div>`; };
+      <label class="field">Stop for the day after losing<input class="input num" name="${d}day" type="number" min="0" step="any" inputmode="decimal" value="${esc(l.day)}" placeholder="No limit"></label>
+      <label class="field">Orders a day<input class="input num" name="${d}count" type="number" min="0" step="1" inputmode="numeric" value="${esc(l.count)}" placeholder="No limit"></label>
+      <label class="field">Minutes to pause after a loss<input class="input num" name="${d}pause" type="number" min="0" max="1440" step="1" inputmode="numeric" value="${esc(l.pause)}" placeholder="None"></label></div>
+      <label class="check"><input type="checkbox" name="${d}lock" ${l.lock ? 'checked' : ''}> Lock: I can tighten these at once, but loosen them only from tomorrow</label>
+      ${S.pf[d].next ? '<p class="field-hint">Looser rules are waiting and take over tomorrow.</p>' : ''}`; };
   dialog({
     title: 'Risk rules',
     body: `<p>Your own limits. The server refuses a new trade that breaks one. You can always exit, and change the rules here.</p>${row('IN')}${row('GL')}
       <p class="faint mt-s">The daily limit counts trades closed today plus open positions. Leave a box empty for no limit.</p>`,
     confirm: 'Save rules', focus: 'first', returnFocus: $('#acctBtn'),
     onSubmit: async fd => {
+      let said = '';
       for (const d of ['IN', 'GL']) {
         const v = k => { const t = String(fd.get(d + k) || '').trim(); if (t && !(+t > 0)) throw new Error('Enter amounts greater than zero, or leave the box empty.'); return t ? +t : null; };
-        const limits = { trade: v('trade'), day: v('day') }, old = S.pf[d].limits || {};
-        if (limits.trade !== (old.trade ?? null) || limits.day !== (old.day ?? null)) await setDesk(d, { limits });
+        const limits = { trade: v('trade'), day: v('day'), count: Math.floor(v('count')) || null, pause: Math.floor(v('pause')) || null, lock: fd.has(d + 'lock') || null }, old = S.pf[d].limits || {};
+        if (Object.keys(limits).some(k => limits[k] !== (old[k] ?? null))) said = (await setDesk(d, { limits })).message;
       }
-      toast('Risk rules saved.', { kind: 'success' });
+      toast(!said || said === 'Saved.' ? 'Risk rules saved.' : said, { kind: 'success', timeout: 7000 });
     },
   });
 }
