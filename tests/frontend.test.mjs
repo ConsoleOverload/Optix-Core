@@ -14,10 +14,11 @@ const { esc, safeCell, toCsv, shortDate, weekday } = await import('../static/js/
 const { S } = await import('../static/js/state.js');
 const { positionsTable, ordersTable, updatePositionCells } = await import('../static/js/positions.js');
 const persist = await import('../static/js/persist.js');
-const { margin } = await import('../static/js/pricing.js');
+const { margin, probProfit, analyzePayoff, N, YEAR_MS, bs } = await import('../static/js/pricing.js');
 const { nextId } = await import('../static/js/trade.js');
 const { pollingPaused, pollActive } = await import('../static/js/market.js');
-const { plainWords } = await import('../static/js/ticket.js');
+const { strikeIndex } = await import('../static/js/oi.js');
+const { plainWords, dateSteps } = await import('../static/js/ticket.js');
 
 const desk = (o = {}) => ({ cash: 100, start: 100, real: 0, pos: [], pendingOrders: [], journal: [], uid: 0, notices: [], equity: [], rev: 0, ...o });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -137,6 +138,51 @@ test('capital for a defined-risk spread equals its maximum loss', () => {
   near(need([leg('C', 105, -1, 2), leg('C', 110, 1, 1), leg('P', 95, -1, 2), leg('P', 90, 1, 1)]), 3);
   near(margin([leg('C', 100, -1, 5)]), 15);                          // naked call: SPAN-like estimate
   near(margin([leg('C', 100, 1, 5)]), 0);
+});
+
+const near = (a, b, eps = 1e-3) => assert.ok(Math.abs(a - b) < eps, `${a} vs ${b}`);
+test('probability of profit matches Black-Scholes', () => {
+  const S0 = 100, vol = 0.2, T = 0.25, r = 0.065, sd = vol * Math.sqrt(T);
+  const above = K => N((Math.log(S0 / K) + (r - vol * vol / 2) * T) / sd);
+  near(probProfit(x => Math.max(0, x - 105) - 2, S0, vol, T, r), above(107));          // long call: above breakeven
+  near(probProfit(x => 2 - Math.max(0, x - 105), S0, vol, T, r), 1 - above(107));      // the seller's side is the rest
+  near(probProfit(x => 1 - Math.max(0, x - 105) - Math.max(0, 95 - x), S0, vol, T, r), above(94) - above(106));   // short strangle
+  near(probProfit(() => 1, S0, vol, T), 1, 1e-6);
+  assert.equal(probProfit(() => 0, S0, vol, T), 0);       // breaking even is not a profit
+  for (const bad of [[0, vol, T], [S0, 0, T], [S0, vol, 0], [undefined, vol, T], [S0, NaN, T]]) assert.equal(probProfit(() => 1, ...bad), null);
+});
+
+test('what-if values agree with today and with expiry', () => {
+  const exp = Date.now() + 20 * 864e5, leg = (c, K, q, e, more = 0) => ({ c, K, q, e, iv: 0.2, expTs: exp + more });
+  const a = analyzePayoff([leg('C', 100, 1, 3), leg('C', 110, -1, 1)], 100, 'GL');
+  for (const x of [80, 100, 105, 130]) {
+    near(a.pnlAt(x, a.now), a.today(x), 1e-9);
+    near(a.pnlAt(x, a.horizon), a.atExp(x), 1e-9);
+    near(a.pnlAt(x, a.horizon, 15), a.atExp(x), 1e-9);    // volatility no longer matters at expiry
+  }
+  const long = analyzePayoff([leg('C', 100, 1, 3)], 100, 'GL');
+  assert.ok(long.pnlAt(100, long.now, 5) > long.pnlAt(100, long.now));
+  assert.ok(long.pnlAt(100, long.now + 10 * 864e5) < long.pnlAt(100, long.now));
+  near(long.pnlAt(100, long.now, 5), bs(100, 100, 'C', 20 * 864e5 / YEAR_MS, 0.25).price - 3, 1e-4);
+  assert.ok(Number.isFinite(long.pnlAt(100, long.now, -90)));
+  const cal = analyzePayoff([leg('C', 100, -1, 3), leg('C', 100, 1, 5, 30 * 864e5)], 100, 'GL');   // calendar spread
+  near(cal.pnlAt(103, cal.horizon), cal.atExp(103), 1e-9);
+});
+
+test('date slider reaches expiry in whole steps', () => {
+  const h = 3600e3;
+  assert.deepEqual(dateSteps(10 * h), { step: h, n: 10 });
+  assert.deepEqual(dateSteps(7 * 24 * h), { step: 6 * h, n: 28 });
+  assert.deepEqual(dateSteps(30 * 24 * h + 1), { step: 24 * h, n: 31 });
+  assert.equal(dateSteps(60e3).n, 1);
+});
+
+test('prices are placed between strikes on the open interest chart', () => {
+  assert.equal(strikeIndex([90, 100, 110], 105), 1.5);
+  assert.equal(strikeIndex([90, 100, 110], 90), 0);
+  assert.equal(strikeIndex([90, 100, 110], 110), 2);
+  assert.equal(strikeIndex([90, 100, 110], 111), -1);
+  assert.equal(strikeIndex([], 1), -1);
 });
 
 test('the payoff is explained in words', () => {

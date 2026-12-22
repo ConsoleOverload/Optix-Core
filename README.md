@@ -18,6 +18,9 @@ The app has four views, reached from the top bar (or the bottom bar on a phone):
   - Select **B**/**S**, or a bid/ask price, to add a leg; or start from a strategy preset grouped by market view.
   - Filter the presets by **Buying** or **Selling** strategies. The ticket's **Expiry** selector moves the whole strategy to another expiry.
   - The ticket shows estimated fills, capital needed, net premium, max profit/loss, breakevens, estimated margin, a payoff chart, and the payoff in plain words.
+  - **Probability of profit** estimates the chance of ending with any profit at expiry, assuming the underlying moves as its at-the-money implied volatility suggests.
+  - The **What if** sliders under the payoff chart change the date, price and volatility, and show the estimated P&L in that scenario.
+  - The chain's **OI** view shows open interest by strike, the put-call ratio, max pain, and (for NSE) the day's change. The totals cover every listed strike.
   - Orders with more than one leg open a review before they are placed.
   - SOL, BTC, ETH and gold also have a separate **Perpetual** tab, with 2x to 50x leverage.
   - The **INR desk** / **USD desk** button jumps to the other desk and returns to the instrument you last used there.
@@ -41,6 +44,7 @@ INR (NSE/BSE) and USD (crypto and gold) are separate desks with separate cash. T
   - **Stale:** the feed is not refreshing, so the last good data is shown
 - **Polled, not streamed.** Prices are polled every 4 s, with up to 8 s of server cache, not streamed tick by tick.
 - **No invented quotes.** Bid, ask and last are shown only when an exchange quoted them.
+- **Open interest is never estimated.** Chains priced by the model (SENSEX without Groww, and gold) have none, and the OI view says so.
 - **Model values are marked.** In a live chain, any mark, IV or Greek that comes from the model instead of the exchange is shown in italics. The footer says how marks, IV and Greeks were produced.
 - **Greek units.** Theta is per calendar day and vega per volatility point.
 - **Equity history is real.** It is recorded every 5 minutes while the app is open and after each trade. Periods when the app was closed are left blank, not filled in.
@@ -88,6 +92,7 @@ The second command needs Node 20 or newer, which the app itself does not use. Th
 - The chain fallbacks used when NSE or the crypto venues are down
 - Labelling of model values, and that no quote is ever invented
 - The security rules above, including hostile and malformed input
+- Open interest totals and max pain, probability of profit against Black-Scholes, and the what-if values
 - Frontend: escaping, export safety, saving (overlaps, failures, conflicts), polling and spread margin
 
 ## Environment variables
@@ -165,7 +170,7 @@ static/js/              native ES modules, no build step:
   state.js api.js       shared state and preferences, JSON client and server clock
   market.js pricing.js  polling and feed status; marks, Greeks, margin, payoff maths
   persist.js trade.js   saving (with conflict handling) and settlement requests; order logic
-  terminal.js chain.js ticket.js positions.js picker.js   the Terminal view
+  terminal.js chain.js oi.js ticket.js positions.js picker.js   the Terminal view
   portfolio.js analytics.js journal.js charts.js          other views and the SVG charts
 tests/                  offline tests: test_core.py, test_hardening.py, frontend.test.mjs
 ```

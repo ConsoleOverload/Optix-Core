@@ -204,6 +204,36 @@ def _pos(x) -> Optional[float]:
     return v if v is not None and v > 0 else None
 
 
+def oi_summary(quotes: Dict[float, dict]) -> Optional[dict]:
+    """Open interest across every listed strike of one expiry (the chain sent to the browser is only a
+    window around spot). None when no venue reports open interest: it is never estimated.
+    Max pain is the listed strike at which option buyers would receive the least at expiry."""
+    calls, puts, chg = {}, {}, {"C": None, "P": None}
+    for k, row in quotes.items():
+        for cp, side in (("C", calls), ("P", puts)):
+            q = row.get(cp) or {}
+            oi, d = _finite(q.get("oi")), _finite(q.get("oi_chg"))
+            if oi is not None and oi >= 0:
+                side[k] = oi
+                if d is not None:
+                    chg[cp] = (chg[cp] or 0) + d
+    tc, tp = sum(calls.values()), sum(puts.values())
+    if tc + tp <= 0:
+        return None
+
+    def payout(x):
+        return (sum(oi * (x - k) for k, oi in calls.items() if x > k)
+                + sum(oi * (k - x) for k, oi in puts.items() if x < k))
+    return {
+        "calls": round(tc, 2), "puts": round(tp, 2), "pcr": round(tp / tc, 3) if tc else None,
+        "max_pain": min(sorted(set(calls) | set(puts)), key=payout),
+        "top_call": max(calls, key=calls.get) if tc else None, "top_put": max(puts, key=puts.get) if tp else None,
+        "calls_chg": None if chg["C"] is None else round(chg["C"], 2),
+        "puts_chg": None if chg["P"] is None else round(chg["P"], 2),
+        "strikes": len(set(calls) | set(puts)),
+    }
+
+
 def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes: Dict[float, dict],
               atm_iv: Optional[float], step: float, n_side: int, fwd: Optional[float] = None) -> dict:
     """Merge exchange quotes with the model. Every strike gets a mark, IV and Greeks; each cell's
@@ -267,6 +297,7 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
                 "theta": round((xq if xg else g)["theta"], 4),
                 "vega": round((xq if xg else g)["vega"], 4),
                 "oi": _finite(q.get("oi")),
+                "oi_chg": _finite(q.get("oi_chg")),
                 "volume": _finite(q.get("volume")),
                 "chg_pct": round(chg, 2) if chg is not None else None,
                 "quoted": bool(bid or ask or ltp or msrc == "exchange"),
@@ -275,6 +306,7 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
         rows.append(row)
     atm_k = min(strikes, key=lambda k: abs(k - S)) if strikes else None
     return {"rows": rows, "atm_strike": atm_k, "atm_iv": round(atm_iv * 100, 2),
+            "oi": oi_summary(quotes),
             "model_cells": counts["mark"].get("model", 0), "counts": counts}
 
 

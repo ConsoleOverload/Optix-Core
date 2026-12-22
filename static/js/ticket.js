@@ -3,11 +3,11 @@
 import { S, curDesk, getPref, setPref, emit } from './state.js';
 import { serverNow } from './api.js';
 import { fetchChain } from './market.js';
-import { getChain, expiryInfo, estFill, quote, priceInfo, lotOf, analyzePayoff, atmIv, margin } from './pricing.js';
+import { getChain, expiryInfo, estFill, quote, priceInfo, lotOf, analyzePayoff, probProfit, atmIv, margin, RATE, YEAR_MS } from './pricing.js';
 import { orderCheck, placeOptions, placePerp, legQty, nextId } from './trade.js';
 import { payoffChart } from './charts.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
-import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown } from './util.js';
+import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown, clamp, expiryLong } from './util.js';
 
 let mode = 'options';           // options | perp
 let orderType = 'MKT';
@@ -88,7 +88,13 @@ export function renderTicket() {
         <div class="sec-title"><h3>Payoff</h3><span class="faint" id="tkHorizon"></span></div>
         <div class="payoff-box chart-box" id="tkPayoff" aria-describedby="tkReadout"></div>
         <div class="chart-readout" id="tkReadout">Hover or use the arrow keys on the chart to read values.</div>
-        <div class="legend"><span><i class="lg-exp"></i>At expiry</span><span><i class="lg-today"></i>Today (model)</span><span><i class="lg-spot"></i>Spot</span><span>Ticks on zero line = breakevens</span></div>
+        <div class="legend"><span><i class="lg-exp"></i>At expiry</span><span><i class="lg-today"></i><span id="tkCurve">Today (model)</span></span><span><i class="lg-spot"></i>Spot</span><span>Ticks on zero line = breakevens</span></div>
+        <div class="whatif" role="group" aria-labelledby="wiH">
+          <div class="sec-title"><h3 id="wiH">What if</h3><button type="button" class="btn btn-quiet btn-sm" id="wiReset" hidden>Reset</button></div>
+          ${[['wiDate', 'Date'], ['wiPx', 'Price'], ['wiIv', 'Volatility']].map(([id, l]) =>
+            `<label for="${id}">${l}</label><input type="range" id="${id}" value="0"><output for="${id}" id="${id}Out"></output>`).join('')}
+          <p class="wi-res" id="wiRes" aria-live="polite"></p>
+        </div>
       </section>
     </div>
     <div class="ticket-body" id="tkPerp" role="tabpanel" aria-label="Perpetual futures" hidden>${perp ? perpMarkup(i) : ''}</div>
@@ -98,6 +104,7 @@ export function renderTicket() {
       <div class="ticket-actions"><button type="button" class="btn btn-primary btn-lg" id="tkPlace" disabled>Place order</button></div>
     </div>`;
   bindTabs($('#tkTabs'), t => setMode(t));
+  if (whatFor !== S.und) { whatFor = S.und; resetWhatIf(); }
   setMode(mode);
   renderLegs();
 }
@@ -305,6 +312,12 @@ function basketGreeks(legs) {
   return { d, t, v, ok };
 }
 
+/** Chance of any profit at the nearest expiry, from the at-the-money IV of that expiry. */
+function popOf(legs, a, dk) {
+  const near = legs.reduce((m, l) => (l.expTs < m.expTs ? l : m));
+  return probProfit(a.atExp, S.spot[S.und], atmIv(near.u, near.exp), (a.horizon - a.now) / YEAR_MS, RATE[dk]);
+}
+
 let lastAnalysis = null;
 function analysis(legs, chk, dk) {
   const S0 = S.spot[S.und];
@@ -326,10 +339,13 @@ function renderMetrics(legs, chk, dk) {
   const maxL = !a ? '—' : a.unlimitedLoss ? 'Unlimited' : money(a.maxLoss, dk, { sign: true });
   const lossNote = a && a.unlimitedLoss ? `<small>Loss keeps growing if ${esc(u)} rises (net short calls)</small>`
     : a && a.lossToZero && a.maxLoss < 0 ? `<small>Reached only if ${esc(u)} falls to zero</small>` : '';
+  const pop = a ? popOf(legs, a, dk) : null;
   const need = cost == null ? null : Math.max(0, cost + chk.marginAdd);
   $('#tkPlain').textContent = a ? plainWords(a, dk) : '';
   box.innerHTML = `
     <div class="wide"><dt title="Virtual cash this order uses: net premium plus the margin it adds">Capital needed</dt><dd>${money(need, dk)}${need == null ? '' : ` <small>${cost > 0 ? `premium ${money(cost, dk)}` : `credit ${money(-cost, dk)} received`}${chk.marginAdd > 0 ? `, margin ${money(chk.marginAdd, dk)}` : ''}</small>`}</dd></div>
+    <div class="wide"><dt title="Estimated chance of ending with any profit at expiry, if ${esc(u)} moves as much as its at-the-money implied volatility suggests. It says nothing about how large the profit or loss is.">Probability of profit (est.)</dt>
+      <dd>${pop == null ? '—' : `${pop > 0.99 ? 'Over 99' : pop < 0.01 ? 'Under 1' : Math.round(pop * 100)}% <small>of any profit at ${new Set(legs.map(l => l.expTs)).size > 1 ? 'the nearest ' : ''}expiry</small>`}</dd></div>
     <div><dt>Net premium</dt><dd>${cost == null ? '—' : `${money(Math.abs(cost), dk)} <small>${cost > 0 ? 'debit' : cost < 0 ? 'credit' : ''}</small>`}</dd></div>
     <div><dt title="Estimated SPAN-like margin added by this order">Margin (est.)</dt><dd>${chk.missing ? '—' : money(chk.marginAdd, dk)}</dd></div>
     <div><dt>Max profit</dt><dd class="pos">${maxP}</dd></div>
@@ -348,9 +364,46 @@ export function plainWords(a, dk) {
   return `${best} ${worst}${be.length ? ` You break even near ${be.length > 1 ? be.slice(0, -1).join(', ') + ' and ' + be[be.length - 1] : be[0]}.` : ''}`;
 }
 
+// ------------------------------------------------------------------ what-if sliders
+const HOUR = 3600e3;
+let what = { date: 0, px: 0, iv: 0 }, whatFor = '';   // date: steps from now ; px: % move ; iv: volatility points
+function resetWhatIf() { what = { date: 0, px: 0, iv: 0 }; }
+/** Slider steps to the nearest expiry: hourly in the last two days, then 6-hourly, then daily. */
+export function dateSteps(ms) {
+  const step = ms <= 48 * HOUR ? HOUR : ms <= 14 * 24 * HOUR ? 6 * HOUR : 24 * HOUR;
+  return { step, n: Math.max(1, Math.ceil(ms / step)) };
+}
+
+/** Bring the sliders in line with the strategy and return the chosen scenario (null when all are at zero). */
+function whatIf(a, dk) {
+  const S0 = S.spot[S.und], { step, n } = dateSteps(a.horizon - a.now);
+  const reach = [5, 10, 20, 35, 60].find(m => m >= (a.hi / S0 - 1) * 100 - 1e-6) || 60, pxMax = Math.max(reach, Math.ceil(Math.abs(what.px)));
+  what.date = clamp(what.date, 0, n);
+  const set = (id, min, max, st, v, out) => {
+    const el = $('#' + id);
+    Object.assign(el, { min, max, step: st });
+    if (+el.value !== v) el.value = v;
+    el.setAttribute('aria-valuetext', out);
+    $(`#${id}Out`).textContent = out;
+  };
+  const ts = Math.min(a.horizon, a.now + what.date * step), price = S0 * (1 + what.px / 100), atEnd = what.date === n;
+  const when = what.date === 0 ? 'Now' : atEnd ? 'At expiry' : expiryLong(ts, dk).replace(/^\w+, /, '').replace(/ \d{4}/, '');
+  const sign = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v);
+  set('wiDate', 0, n, 1, what.date, when);
+  set('wiPx', -pxMax, pxMax, reach > 10 ? 0.5 : 0.1, what.px, `${px(price, dk)} (${sign(what.px)}%)`);
+  set('wiIv', -20, 40, 1, what.iv, what.iv ? `${sign(what.iv)} pts` : 'As now');
+  const on = !!(what.date || what.px || what.iv);
+  $('#wiReset').hidden = !on;
+  return on ? { ts, price, when, atEnd, fn: x => a.pnlAt(x, ts, what.iv) } : null;
+}
+
 function renderPayoff(legs, chk, dk) {
   const a = lastAnalysis, el = $('#tkPayoff');
   if (!a || !el) return;
+  const w = whatIf(a, dk), v = w ? w.fn(w.price) : a.today(S.spot[S.und]);
+  $('#tkCurve').textContent = w ? `${w.when}${what.iv ? `, IV ${what.iv > 0 ? '+' : '−'}${Math.abs(what.iv)}` : ''} (model)` : 'Today (model)';
+  const res = `<b class="${tone(v)}">${money(v, dk, { sign: true })}</b> ${w ? 'estimated P&amp;L in this scenario' : 'estimated P&amp;L if you closed now at model prices'}`;
+  if ($('#wiRes').innerHTML !== res) $('#wiRes').innerHTML = res;
   const exp = legs.map(l => l.expTs);
   const mixed = new Set(exp).size > 1;
   $('#tkHorizon').textContent = mixed ? `At ${shortDate(new Date(a.horizon).toISOString().slice(0, 10))} (nearest expiry)` : '';
@@ -359,6 +412,7 @@ function renderPayoff(legs, chk, dk) {
     fmtX: x => px(x, dk),
     fmtY: (v, full) => (full ? money(v, dk, { sign: true }) : money(v, dk, { dp: 0 }).replace('.00', '')),
     readout: $('#tkReadout'),
+    target: w && { fn: w.fn, price: w.price, label: w.when === 'Now' ? 'what if' : w.when.toLowerCase() === 'at expiry' ? 'what if' : w.when },
     ariaLabel: `Payoff at expiry for ${legs.length} legs. Max profit ${a.unlimitedProfit ? 'unlimited' : money(a.maxProfit, dk)}, max loss ${a.unlimitedLoss ? 'unlimited' : money(a.maxLoss, dk)}.`,
   });
 }
@@ -434,6 +488,7 @@ export function initTicket() {
       $('#tkPresetRows').innerHTML = presetRows();
     } else if (d.preset) loadPreset(d.preset);
     else if (t.id === 'tkClear') clearBasket();
+    else if (t.id === 'wiReset') { resetWhatIf(); updateTicket(); $('#wiDate').focus(); }
     else if (d.flip) { const l = S.basket.find(x => x.id === +d.flip); if (l) { l.s *= -1; l.limit = null; basketChanged(); } }
     else if (d.del) { S.basket = S.basket.filter(x => x.id !== +d.del); basketChanged(); }
     else if (d.lotsInc || d.lotsDec) {
@@ -458,6 +513,12 @@ export function initTicket() {
     else if (d.limit) { const l = S.basket.find(x => x.id === +d.limit); if (l) { l.limit = parseFloat(el.value) || null; updateTicket(); } }
     else if (el.id === 'pfLev') { setPref('lev', el.value); updatePerp(); }
     else if (el.id === 'pfType') { if (el.value === 'LMT') { const m = priceInfo(S.und, 0, 'F'); if (m) $('#pfLmt').value = m.v.toFixed(2); } updatePerp(); }
+  });
+  const WI = { wiDate: 'date', wiPx: 'px', wiIv: 'iv' };
+  root.addEventListener('input', e => {
+    if (!WI[e.target.id]) return;
+    what[WI[e.target.id]] = +e.target.value;
+    if (lastAnalysis) renderPayoff(S.basket, null, curDesk());
   });
   root.addEventListener('input', e => { if (e.target.id === 'pfQty' || e.target.id === 'pfLmt') updatePerp(); });
 }

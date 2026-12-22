@@ -444,7 +444,7 @@ main:focus { outline: none; }
 
 /* expiry bar */
 .expiry-bar { display: flex; align-items: center; gap: 10px 14px; padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-.exp-strip { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: thin; padding: 2px; flex: 1 1 320px; min-width: 0; }
+.exp-strip { position: relative; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: thin; padding: 2px; flex: 1 1 320px; min-width: 0; }
 .exp-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; flex: none;
   border: 1px solid var(--line); background: var(--raised); font-size: 12.5px; font-weight: 600; color: var(--ink-2);
@@ -551,6 +551,19 @@ table.chain { width: 100%; font-size: 12.5px; }
 .metrics small { font-weight: 500; color: var(--muted); font-size: 11px; }
 .payoff-box { position: relative; }
 .payoff-box svg { display: block; width: 100%; height: auto; }
+.whatif { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(112px, auto); gap: 6px 10px; align-items: center; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
+.whatif .sec-title, .whatif .wi-res { grid-column: 1 / -1; margin: 0; min-height: 28px; }
+.whatif label { color: var(--muted); font-weight: 600; }
+.whatif input[type="range"] { width: 100%; min-width: 0; margin: 0; height: 24px; accent-color: var(--accent); cursor: pointer; }
+.whatif output { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.wi-res { font-size: 12.5px; color: var(--muted); }
+.wi-res b { font-size: 15px; }
+.oi-view { padding: 14px; }
+.oi-metrics { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.oi-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 6px; min-height: 30px; }
+.legend .lg-call, .legend .lg-put { width: 10px; height: 10px; border: 0; background: var(--c4); }
+.legend .lg-put { background: var(--c1); }
+.oi-note { margin: 8px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
 .chart-readout { font-size: 11.5px; color: var(--ink-2); min-height: 17px; margin-top: 4px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11px; color: var(--muted); margin-top: 4px; }
 .legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }

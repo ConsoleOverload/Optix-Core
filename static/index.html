@@ -136,9 +136,10 @@
               <option value="10">21 strikes</option>
               <option value="20">41 strikes</option>
             </select>
-            <div class="seg" role="group" aria-label="Chain columns">
+            <div class="seg" role="group" aria-label="Chain view">
               <button type="button" id="colQuotes" aria-pressed="true">Quotes</button>
               <button type="button" id="colGreeks" aria-pressed="false">Greeks</button>
+              <button type="button" id="colOi" aria-pressed="false" title="Open interest: put-call ratio, max pain and OI by strike">OI</button>
             </div>
             <button type="button" class="icon-btn sm" id="centerAtm" title="Scroll to the at-the-money strike"><svg class="ic" aria-hidden="true"><use href="#i-crosshair"/></svg><span class="sr-only">Scroll to the at-the-money strike</span></button>
           </div>
@@ -147,6 +148,7 @@
         <div class="chain-notice" id="chainNotice" hidden></div>
         <div class="chain-wrap" id="chainWrap" tabindex="0" role="region" aria-labelledby="h-chain"><table class="chain" id="chain"></table></div>
         <div class="chain-foot" id="chainFoot"></div>
+        <div class="oi-view" id="oiView" role="region" aria-label="Open interest" hidden></div>
       </section>
 
       <aside class="panel ticket" id="ticket" aria-labelledby="h-ticket"></aside>

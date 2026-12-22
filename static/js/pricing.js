@@ -142,6 +142,13 @@ export function analyzePayoff(legs, S0, dk) {
   const today = x => legs.reduce((a, l) => (l.c === 'F' ? a + l.q * (x - l.e)
     : a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - now) / YEAR_MS, l.iv, r).price - l.e)), 0);
 
+  /** Model P&L with the underlying at x, at time ts, with every leg's IV moved by ivPts volatility points. */
+  const pnlAt = (x, ts, ivPts = 0) => legs.reduce((a, l) => {
+    if (l.c === 'F') return a + l.q * (x - l.e);
+    if (l.expTs <= ts + 1000) return a + l.q * (intr(x, l.K, l.c) - l.e);
+    return a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - ts) / YEAR_MS, Math.max(0.01, l.iv + ivPts / 100), r).price - l.e);
+  }, 0);
+
   const ks = opts.map(l => l.K);
   const hi = Math.max(S0, ...ks) * 3;
   const slopeR = (atExp(hi) - atExp(hi * 0.999)) / (hi * 0.001);
@@ -170,5 +177,26 @@ export function analyzePayoff(legs, S0, dk) {
   const Th = Math.max((horizon - now) / YEAR_MS, 1 / 365);
   let w = Math.min(0.35, Math.max(0.04, 2 * ivAvg * Math.sqrt(Th)));
   for (const b of breakevens) w = Math.max(w, Math.min(0.6, Math.abs(b / S0 - 1) * 1.15));
-  return { atExp, today, horizon, maxProfit, maxLoss, lossAtZero, lossToZero, unlimitedProfit, unlimitedLoss, breakevens, lo: S0 * (1 - w), hi: S0 * (1 + w) };
+  return { atExp, today, pnlAt, now, horizon, maxProfit, maxLoss, lossAtZero, lossToZero, unlimitedProfit, unlimitedLoss, breakevens, lo: S0 * (1 - w), hi: S0 * (1 + w) };
+}
+
+/**
+ * Estimated chance (0 to 1) that pnl(x) is above zero at time T (years), if the underlying moves as its
+ * at-the-money implied volatility says: a lognormal spread of prices around the risk-free forward.
+ * Integrated over price, so it works for any payoff shape. null when an input is missing.
+ */
+export function probProfit(pnl, S0, vol, T, r = 0) {
+  if (!(S0 > 0 && vol > 0 && T > 0)) return null;
+  const sd = vol * Math.sqrt(T), mid = Math.log(S0) + (r - vol * vol / 2) * T, n = 1200, Z = 6;
+  let sum = 0, z0 = -Z, v0 = pnl(Math.exp(mid + sd * z0));
+  for (let i = 1; i <= n; i++) {
+    const z1 = -Z + 2 * Z * i / n, v1 = pnl(Math.exp(mid + sd * z1));
+    if (v0 > 0 && v1 > 0) sum += N(z1) - N(z0);
+    else if (v0 > 0 || v1 > 0) {              // profit starts or ends inside this step
+      const cut = z0 + (z1 - z0) * v0 / (v0 - v1);
+      sum += v0 > 0 ? N(cut) - N(z0) : N(z1) - N(cut);
+    }
+    z0 = z1; v0 = v1;
+  }
+  return Math.min(1, Math.max(0, sum));
 }

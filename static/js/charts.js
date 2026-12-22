@@ -178,10 +178,12 @@ export function columnChart(el, { cols, fmt = v => String(v), height = 170, aria
  * Strategy payoff: P&L at expiry (solid, shaded green above zero / red below) and today (dashed).
  * a = analyzePayoff() result. fmtX formats underlying prices, fmtY money.
  */
-export function payoffChart(el, a, { spot, fmtX, fmtY, readout, height = 190, ariaLabel }) {
+export function payoffChart(el, a, { spot, fmtX, fmtY, readout, height = 190, ariaLabel, target = null }) {
+  // target: { fn, price, label } replaces the "today" curve with a what-if curve and marks its price
+  const curve = target ? target.fn : a.today, curveName = target ? target.label : 'today';
   const W = measure(el, 340), H = height, padL = 58, padR = 10, padT = 10, padB = 24, M = 160;
   const xs = [], ye = [], yt = [];
-  for (let i = 0; i <= M; i++) { const x = a.lo + (a.hi - a.lo) * i / M; xs.push(x); ye.push(a.atExp(x)); yt.push(a.today(x)); }
+  for (let i = 0; i <= M; i++) { const x = a.lo + (a.hi - a.lo) * i / M; xs.push(x); ye.push(a.atExp(x)); yt.push(curve(x)); }
   const t = niceTicks(Math.min(0, ...ye, ...yt), Math.max(0, ...ye, ...yt), 4);
   const X = x => padL + (W - padL - padR) * (x - a.lo) / (a.hi - a.lo);
   const Y = y => padT + (H - padT - padB) * (t.hi - y) / (t.hi - t.lo);
@@ -199,7 +201,11 @@ export function payoffChart(el, a, { spot, fmtX, fmtY, readout, height = 190, ar
   g += `<path d="${line}" fill="none" stroke="var(--ink)" stroke-width="1.9"/>`;
   if (spot >= a.lo && spot <= a.hi) {
     g += `<line x1="${X(spot)}" x2="${X(spot)}" y1="${padT}" y2="${H - padB}" stroke="var(--brass)" stroke-dasharray="3 3"/>` +
-      `<circle cx="${X(spot)}" cy="${Y(a.today(spot))}" r="3.5" fill="var(--brass)"/>`;
+      `<circle cx="${X(spot)}" cy="${Y(curve(spot))}" r="3.5" fill="var(--brass)"/>`;
+  }
+  if (target && target.price !== spot && target.price >= a.lo && target.price <= a.hi) {
+    g += `<line x1="${X(target.price)}" x2="${X(target.price)}" y1="${padT}" y2="${H - padB}" stroke="var(--c3)" stroke-dasharray="3 3"/>` +
+      `<circle cx="${X(target.price)}" cy="${Y(curve(target.price))}" r="4" fill="var(--c3)" stroke="var(--surface)" stroke-width="1.5"/>`;
   }
   for (const b of a.breakevens) {
     if (b < a.lo || b > a.hi) continue;
@@ -223,7 +229,7 @@ export function payoffChart(el, a, { spot, fmtX, fmtY, readout, height = 190, ar
     const [c1, c2] = hov.querySelectorAll('circle');
     c1.setAttribute('cx', X(x)); c1.setAttribute('cy', Y(ye[idx]));
     c2.setAttribute('cx', X(x)); c2.setAttribute('cy', Y(yt[idx]));
-    if (readout) readout.textContent = `At ${fmtX(x)}: expiry ${fmtY(ye[idx], true)} · today ${fmtY(yt[idx], true)}`;
+    if (readout) readout.textContent = `At ${fmtX(x)}: expiry ${fmtY(ye[idx], true)} · ${curveName} ${fmtY(yt[idx], true)}`;
   };
   svg.addEventListener('pointermove', e => {
     const r = svg.getBoundingClientRect();
@@ -240,3 +246,59 @@ export function payoffChart(el, a, { spot, fmtX, fmtY, readout, height = 190, ar
   el.onblur = () => hov.setAttribute('visibility', 'hidden');
 }
 
+/**
+ * Two columns per category, e.g. call and put open interest by strike.
+ * cols: [{ label, a, b }] (null = not reported) ; names/colors: for a and b ; markers: [{ at (fractional column index), label, color }]
+ */
+export function pairedColumnChart(el, { cols, names, colors, fmt, height = 260, markers = [], readout, ariaLabel = 'Column chart' }) {
+  if (!cols.length) { el.innerHTML = ''; return; }
+  const W = measure(el), H = height, padL = 52, padR = 8, padT = 24, padB = 26, n = cols.length;
+  const vals = cols.flatMap(c => [c.a, c.b]).filter(v => v != null);
+  const t = niceTicks(Math.min(0, ...vals), Math.max(0, ...vals), 4);
+  const Y = v => padT + (H - padT - padB) * (t.hi - v) / (t.hi - t.lo);
+  const slot = (W - padL - padR) / n, bar = Math.max(1, Math.min(18, slot * 0.38)), mid = i => padL + slot * (i + 0.5);
+  let g = '';
+  for (const v of t.ticks) {
+    g += `<line x1="${padL}" x2="${W - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="${v === 0 ? 'var(--line-2)' : 'var(--hair)'}"/>` +
+      `<text x="${padL - 6}" y="${Y(v) + 4}" font-size="10.5" text-anchor="end" fill="var(--muted)">${esc(fmt(v))}</text>`;
+  }
+  g += `<rect class="hl" x="0" y="${padT}" width="${slot}" height="${H - padT - padB}" fill="var(--ink)" opacity=".07" visibility="hidden"/>`;
+  const every = Math.ceil(46 / slot);
+  cols.forEach((c, i) => {
+    [[c.a, mid(i) - bar - 0.5, colors[0]], [c.b, mid(i) + 0.5, colors[1]]].forEach(([v, x, col]) => {
+      if (v == null) return;
+      const y1 = Y(Math.max(0, v)), y2 = Y(Math.min(0, v));
+      g += `<rect x="${x.toFixed(1)}" y="${y1.toFixed(1)}" width="${bar.toFixed(1)}" height="${Math.max(v ? 1 : 0, y2 - y1).toFixed(1)}" fill="${col}"/>`;
+    });
+    if ((i - Math.floor(n / 2)) % every === 0) g += `<text x="${mid(i)}" y="${H - 8}" font-size="10.5" text-anchor="middle" fill="var(--muted)">${esc(c.label)}</text>`;
+  });
+  markers.forEach((m, k) => {
+    const x = padL + slot * (m.at + 0.5);
+    if (x < padL || x > W - padR) return;
+    const right = x > W * 0.7;
+    g += `<line x1="${x}" x2="${x}" y1="${padT - 4}" y2="${H - padB}" stroke="${m.color}" stroke-dasharray="4 3"/>` +
+      `<text x="${x + (right ? -4 : 4)}" y="${k % 2 ? 21 : 10}" font-size="10.5" font-weight="600" text-anchor="${right ? 'end' : 'start'}" fill="${m.color}">${esc(m.label)}</text>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(ariaLabel)}">${g}</svg>`;
+  const svg = el.querySelector('svg'), hl = svg.querySelector('.hl');
+  let idx = -1;
+  const show = i => {
+    idx = clamp(i, 0, n - 1);
+    const c = cols[idx], f = v => (v == null ? 'not reported' : fmt(v));
+    hl.setAttribute('x', padL + slot * idx); hl.setAttribute('visibility', 'visible');
+    if (readout) readout.textContent = `${c.label}: ${names[0]} ${f(c.a)} · ${names[1]} ${f(c.b)}`;
+  };
+  svg.addEventListener('pointermove', e => {
+    const r = svg.getBoundingClientRect();
+    show(Math.floor(((e.clientX - r.left) * (W / r.width) - padL) / slot));
+  });
+  svg.addEventListener('pointerleave', () => hl.setAttribute('visibility', 'hidden'));
+  el.tabIndex = 0;
+  el.onfocus = () => readout && readout.setAttribute('aria-live', 'polite');
+  el.onblur = () => { hl.setAttribute('visibility', 'hidden'); if (readout) readout.removeAttribute('aria-live'); };
+  el.onkeydown = e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    show(idx < 0 ? Math.floor(n / 2) : idx + (e.key === 'ArrowRight' ? 1 : -1));
+  };
+}

@@ -3,11 +3,13 @@
 import { S, getPref, setPref, curDesk } from './state.js';
 import { serverNow } from './api.js';
 import { getChain, expiryInfo } from './pricing.js';
+import { initOi, renderOi } from './oi.js';
 import { feedStatus, POLL_ACTIVE_MS } from './market.js';
 import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, timeIn, DESKS, cpLabel } from './util.js';
 
 let nSide = +getPref('nside', 10);
 let greeks = getPref('greeks', '0') === '1';
+let showOi = getPref('chainOi', '0') === '1';   // open interest view instead of the table
 let built = { key: '', refs: new Map(), cols: null };
 let centeredFor = '';
 let handlers = { pick: () => {}, expiry: () => {}, retry: () => {} };
@@ -36,15 +38,25 @@ export function initChain(h) {
   const sel = $('#strikeCount');
   sel.value = String(nSide);
   sel.addEventListener('change', () => { nSide = +sel.value; setPref('nside', nSide); centeredFor = ''; renderChain(); });
-  const setCols = g => {
-    greeks = g; setPref('greeks', g ? '1' : '0');
-    $('#colQuotes').setAttribute('aria-pressed', String(!g));
-    $('#colGreeks').setAttribute('aria-pressed', String(g));
+  const setCols = (g, oi) => {
+    const back = showOi && !oi;
+    greeks = g; showOi = oi;
+    setPref('greeks', g ? '1' : '0'); setPref('chainOi', oi ? '1' : '0');
+    $('#colQuotes').setAttribute('aria-pressed', String(!g && !oi));
+    $('#colGreeks').setAttribute('aria-pressed', String(g && !oi));
+    $('#colOi').setAttribute('aria-pressed', String(oi));
+    $('#oiView').hidden = !oi;
+    for (const id of ['#chainWrap', '#chainFoot', '#centerAtm']) $(id).hidden = oi;
+    if (back) centeredFor = '';
     renderChain();
   };
-  $('#colQuotes').addEventListener('click', () => setCols(false));
-  $('#colGreeks').addEventListener('click', () => setCols(true));
-  setCols(greeks);
+  $('#colQuotes').addEventListener('click', () => setCols(false, false));
+  $('#colGreeks').addEventListener('click', () => setCols(true, false));
+  $('#colOi').addEventListener('click', () => setCols(greeks, true));
+  initOi();
+  setCols(greeks, showOi);
+  let resized;
+  window.addEventListener('resize', () => { clearTimeout(resized); resized = setTimeout(() => { if (showOi) renderChain(); }, 150); });
   $('#centerAtm').addEventListener('click', () => centerAtm(true));
   narrow.addEventListener('change', () => { centeredFor = ''; renderChain(); });
   $('#chain').addEventListener('click', e => {
@@ -168,6 +180,13 @@ export function renderChain() {
   const u = S.und, ch = getChain(u, S.active[u]), table = $('#chain'), dk = curDesk();
   const lot = ch ? ch.lot : (S.inst[u] && S.inst[u].lot);
   $('#chainSub').textContent = S.inst[u] ? `${u} · lot ${lot}` : '';
+  if (showOi && (ch || !S.chainErr[u])) {
+    $('#chainWrap').hidden = true; $('#oiView').hidden = false;
+    renderOi(ch, ch ? visible(ch) : []);
+    return;
+  }
+  $('#chainWrap').hidden = false;                // also in the OI view when the chain failed: it holds the retry
+  $('#oiView').hidden = true;
   if (!ch) {
     built = { key: '', refs: new Map(), cols: null };
     const err = S.chainErr[u];
@@ -222,7 +241,7 @@ export function renderChain() {
 
 export function updateChain() {
   const u = S.und, ch = getChain(u, S.active[u]);
-  if (!ch || !built.cols) return renderChain();
+  if (showOi || !ch || !built.cols) return renderChain();
   const rows = visible(ch), si = spotIndex(rows, ch.spot);
   const key = [u, ch.expiry, rows.map(r => r.k).join(','), built.cols.call.join(','), greeks, si].join('|');
   if (key !== built.key) return renderChain();

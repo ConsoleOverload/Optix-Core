@@ -125,6 +125,7 @@ def chain(symbol: str, kind: str, expiry: dt.date, ttl: float) -> Dict:
                     "ask": leg.get("sellPrice1") or None,
                     "iv": leg.get("impliedVolatility") or None,
                     "oi": leg.get("openInterest"),
+                    "oi_chg": leg.get("changeinOpenInterest"),  # vs previous close
                     "volume": leg.get("totalTradedVolume"),
                     "chg": leg.get("change"),
                     "chg_pct": leg.get("pChange"),  # vs previous close

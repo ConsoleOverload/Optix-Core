@@ -466,5 +466,37 @@ class Providers(Base):
         self.assertEqual(api.get_option_chain.call_args.kwargs["exchange"], "BSE")
 
 
+class OpenInterest(Base):
+    @staticmethod
+    def q(oi, chg=None):
+        return {"oi": oi, "oi_chg": chg, "ltp": 1}
+
+    def test_summary(self):
+        quotes = {90.0: {"C": self.q(10, 1), "P": self.q(50, 5)}, 100.0: {"C": self.q(30, -4), "P": self.q(40, 2)},
+                  110.0: {"C": self.q(60, 8), "P": self.q(10, -1)}}
+        s = market.oi_summary(quotes)
+        self.assertEqual((s["calls"], s["puts"], s["pcr"], s["strikes"]), (100, 100, 1.0, 3))
+        self.assertEqual((s["top_call"], s["top_put"], s["calls_chg"], s["puts_chg"]), (110, 90, 5, 6))
+        # buyers receive 90: 40*10 + 10*20 = 600 | 100: 10*10 + 10*10 = 200 | 110: 10*20 + 30*10 = 500
+        self.assertEqual(s["max_pain"], 100)
+
+    def test_missing_or_junk_is_never_estimated(self):
+        for quotes in ({}, {100.0: {"C": {"ltp": 5}}}, {100.0: {"C": self.q(0), "P": self.q(0)}},
+                       {100.0: {"C": self.q("-"), "P": self.q(float("nan"))}}, {100.0: {"C": self.q(-5)}}):
+            self.assertIsNone(market.oi_summary(quotes))
+        s = market.oi_summary({100.0: {"P": self.q(7)}})
+        self.assertEqual((s["pcr"], s["top_call"], s["calls_chg"], s["max_pain"]), (None, None, None, 100))
+
+    def test_covers_strikes_outside_the_window(self):
+        quotes = {float(k): {"C": self.q(1), "P": self.q(2)} for k in range(50, 151)}
+        exps = expiry.build_expiries([dt.date(2030, 1, 1)], "IN")
+        body = market._assemble(BY_SYM["NIFTY"], 100.0, exps, exps[0], quotes, 0.2, 1, 5)
+        self.assertEqual((len(body["rows"]), body["oi"]["strikes"], body["oi"]["calls"]), (11, 101, 101))
+
+    def test_model_chain_has_none(self):
+        exps = expiry.build_expiries([dt.date(2030, 1, 1)], "IN")
+        self.assertIsNone(market._assemble(BY_SYM["SENSEX"], 100.0, exps, exps[0], {}, 0.2, 1, 5)["oi"])
+
+
 if __name__ == "__main__":
     unittest.main()
