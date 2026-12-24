@@ -127,7 +127,7 @@ export function legacyData() {
   }
   return out;
 }
-const hasExpiry = x => x.c === 'F' || /^(\d{4}-\d{2}-\d{2}|\d{6})$/.test(x.exp || '') || x.expTs > 0;
+const hasExpiry = x => x.c === 'F' || /^(\d{4}-\d{2}-\d{2}(T12)?|\d{6})$/.test(x.exp || '') || x.expTs > 0;
 /** Returns how many positions could not be carried over (no expiry date); their cost is refunded. */
 export async function importLegacy() {
   const L = legacyData();

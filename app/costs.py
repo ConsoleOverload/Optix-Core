@@ -67,6 +67,6 @@ def expiry_fee(desk: str, sym: str, q: float, value: float, settle: float, code:
 def _is_daily(code: str) -> bool:
     """Bybit charges no delivery fee on daily options; weekly and longer ones expire on Fridays."""
     try:
-        return dt.date.fromisoformat(code).weekday() != 4
+        return dt.date.fromisoformat(code[:10]).weekday() != 4
     except ValueError:
         return False

@@ -5,7 +5,7 @@ The app's screens still use the working name **Paper Desk**. It paper-trades opt
 
 - **Indian markets:** NIFTY, BANKNIFTY, FINNIFTY, SENSEX and all 50 Nifty 50 stocks
 - **Global assets:** SOL, XAUUSD (gold), BTC and ETH
-- **Expiry handling:** contracts expire at their real cutoff (15:30 IST for NSE/BSE, 08:00 UTC for crypto and gold), settle automatically at intrinsic value, and the chain rolls to the next expiry
+- **Expiry handling:** contracts expire at their real cutoff (15:30 IST for NSE/BSE, 17:30 IST for BTC and ETH, 08:00 UTC for SOL and gold), settle automatically at intrinsic value, and the chain rolls to the next expiry
 - **Accounts:** sign-up, two-step sign-in, password reset by recovery code, device list and account deletion, plus a one-click **Demo Trader** with ₹10,00,000 and $10,000 virtual capital
 
 No API keys are needed.
@@ -194,6 +194,7 @@ All variables are optional; see `.env.example`. Copy it to `.env` to use it.
 | `FEATURE_TAPE` | 1 | Record option chains in market hours for the Time Machine |
 | `TAPE_SYMBOLS` | `NIFTY,BANKNIFTY` | Recorded every minute even when nobody is looking (about 4 requests a minute to NSE) |
 | `TAPE_DAYS` / `TAPE_DB` | 45 / `data/tape.db` | How long recordings are kept, and where. Allow about 1.4 MB a day per expiry |
+| `FEATURE_CLOSES` | 1 | Start estimates from the daily closing prices of NSE and BSE (about 1.5 MB a day) |
 | `WARM_SYMBOLS` | `NIFTY,BANKNIFTY,BTC` | Chains loaded when the server starts, so the first page opens at once |
 | `DISABLE_NSE` / `DISABLE_BINANCE` | 0 | Skip an upstream that is blocked on your network |
 | `EXTRA_NSE_HOLIDAYS` | empty | Extra holidays (YYYY-MM-DD) for the offline expiry calendar |
@@ -205,13 +206,15 @@ All data comes from free, public, key-less endpoints. The browser never calls th
 | Instrument | Spot | Option chain | Expiries |
 |---|---|---|---|
 | NIFTY, BANKNIFTY, FINNIFTY, Nifty 50 stocks | Price from the NSE chain; fallback is the Yahoo Finance chart API (`^NSEI`, `RELIANCE.NS`, ...) | **NSE option-chain v3, live**, fetched through a server-side cookie session with a 10 s cache | NSE contract-info, which already includes holiday shifts |
-| SENSEX | Yahoo `^BSESN` | Black-Scholes model; IV from India VIX. **Live from Groww** if you add your own credentials | BSE rules (weekly Thursday) |
-| SOL, BTC, ETH | Bybit index; fallbacks are Binance, then Yahoo | **Bybit options, live** (mark price, bid/ask, IV, Greeks); fallback is Deribit, then the model | Exchange listing, 08:00 UTC |
+| SENSEX | Yahoo `^BSESN` | Estimate from BSE's closing price of each option (daily file), moved to the present price. **Live from Groww** if you add your own credentials | BSE's daily file; fallback is BSE rules (weekly Thursday) |
+| BTC, ETH | Delta India index; fallbacks are Bybit, Binance, then Yahoo | **Delta Exchange India options, live** (mark price, bid/ask, IV, Greeks); fallback is Bybit, Deribit, then the model | Exchange listing, 12:00 UTC (17:30 IST) |
+| SOL | Bybit index; fallbacks are Binance, then Yahoo | **Bybit options, live** (mark price, bid/ask, IV, Greeks); fallback is Deribit, then the model | Exchange listing, 08:00 UTC |
 | XAUUSD | Twelve Data (only if a key is set), then Bybit XAUTUSDT index (1 oz gold token), then Yahoo COMEX `GC=F` | Black-Scholes model; IV from the CBOE Gold VIX (`^GVZ`) | Weekly and monthly Fridays, 08:00 UTC |
 
 How the model and fallbacks work:
 - **Model chains.** Prices use Black-Scholes with a volatility smile. The at-the-money IV is anchored to a live volatility index or to 3-month realised volatility. Greeks (Delta, Gamma, Theta per day, Vega per vol point) are computed for every strike. Live chains also use the model to fill illiquid strikes that have no usable quote.
-- **When a feed fails.** A provider that errors is paused briefly and the next source is tried. A source that can only serve an old cached value is used last, and is labelled **Stale**. If nothing is reachable, the last-known spot price saved in the database is used, also labelled **Stale**.
+- **When NSE's option chain is missing.** Each option is estimated from its own last real price: the last chain received, else the newest recording, else NSE's closing prices of the day before (`FEATURE_CLOSES`). That price is turned into a volatility and priced again at the present spot (`app/surface.py`). Such a chain is labelled **Model**, shows no bid or ask, and names the time of the prices it started from.
+- **When a feed fails.** A provider that errors is paused, for seconds at first and longer if it keeps failing, and the next source is tried. A source that can only serve an old cached value is used last, and is labelled **Stale**. If nothing is reachable, the last-known spot price saved in the database is used, also labelled **Stale**.
 - **Perpetuals.** The mark price comes from Bybit, or from Delta Exchange India when Bybit is down. The ticket names the venue.
 - **Lot sizes.** These come from NSE's official `fo_mktlots.csv`, refreshed every 12 hours. If that file can't be fetched, the values in `app/instruments.py` are used.
 - **Nifty 50 membership.** This changes at the March and September rebalances. Update the `NIFTY50` list in `app/instruments.py` when it does.
@@ -220,14 +223,16 @@ How the model and fallbacks work:
 
 1. The server derives every contract's exact expiry timestamp from its expiry date, and that timestamp alone decides when settlement happens:
    - 15:30 IST for NSE/BSE
-   - 08:00 UTC for crypto and gold
+   - 17:30 IST (12:00 UTC) for BTC and ETH, which are Delta Exchange India contracts
+   - 08:00 UTC for SOL (Bybit) and gold
    - holiday-shifted expiries are flagged in the expiry selector
 
    A timestamp sent by the browser is ignored. Countdowns use the server's clock.
 2. Once that moment passes, the contract stops accepting orders. If you are viewing it, the chain switches to the next expiry with a notice, and expired dates disappear from the expiry selector.
 3. The server settles the position at **intrinsic value**, using the underlying's price at the expiry timestamp:
    - Indian instruments: the Yahoo 1-minute close at 15:30 IST
-   - Crypto and gold: the Bybit index at 08:00 UTC; for gold, Yahoo `GC=F` if Bybit has no price
+   - BTC and ETH: the Delta India index at 12:00 UTC, or the Bybit index if Delta has none
+   - SOL and gold: the Bybit index at 08:00 UTC; for gold, Yahoo `GC=F` if Bybit has no price
 
    ITM options pay `max(0, S−K)` or `max(0, K−S)`; OTM options expire worthless. The settlement price is stored once per contract, so every position on that contract settles identically.
 4. Settlement runs when you load your portfolio, whenever it is saved, and every 30 s in the background. A position therefore settles correctly even if nobody had the app open at expiry. On your next visit, a "while you were away" notice appears, and the trade shows in the journal marked as settled.
@@ -240,6 +245,7 @@ app/security.py         cross-site and size checks, security headers, rate limit
 app/config.py           env / .env settings
 app/instruments.py      indices, global assets, Nifty 50 (single source of truth for the picker)
 app/market.py           unified chain/spot service, live-then-model fallback, settlement prices
+app/surface.py          estimates from the last real option prices, for when a live chain is missing
 app/desk.py             orders, exits, risk rules and desk settings, all priced and checked on the server
 app/shared.py           finished chain answers, built once and shared by every viewer
 app/replay.py tape.py   the Time Machine, and the recorder it can replay
@@ -251,7 +257,7 @@ app/costs.py            brokerage, taxes and exchange fees
 app/assets.py           static files, compressed once in memory, that browsers can cache for good
 app/bs.py               Black-Scholes, Greeks, smile, implied vol
 app/expiry.py           NSE/BSE/global expiry calendars and exact cutoff timestamps
-app/providers/          yahoo.py, nse.py (cookie session), crypto.py (Bybit / Deribit / Delta / Binance), groww.py (optional)
+app/providers/          yahoo.py, nse.py (cookie session), closes.py (daily closing prices of NSE and BSE), crypto.py (Bybit / Deribit / Delta / Binance), groww.py (optional)
 app/net.py              pooled HTTP connections, TTL cache with stale fallback, circuit breakers
 app/db.py               SQLite: a desk's present state, with trades, equity and ledger in tables of their own
 app/auth.py             passwords, two-step sign-in, recovery codes, sessions, demo accounts, throttling

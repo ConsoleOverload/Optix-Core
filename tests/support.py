@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("PAPERDESK_DB", str(Path(tempfile.mkdtemp()) / "test.db"))
-os.environ.update(WARM_SYMBOLS="", FEATURE_TAPE="0")
+os.environ.update(WARM_SYMBOLS="", FEATURE_TAPE="0", FEATURE_CLOSES="0")
 
 from app import db, portfolio  # noqa: E402
 

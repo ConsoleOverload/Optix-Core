@@ -74,8 +74,17 @@ def safe_error(err: object) -> str:
     return text[:200]
 
 
+def _refused(err: Exception) -> bool:
+    """The provider answered, and does not want more requests: unlike a slow answer, no reason to ask again soon."""
+    return getattr(getattr(err, "response", None), "status_code", None) in (401, 403, 429)
+
+
 class Breaker:
-    """Skip a provider for `cooldown` seconds after `threshold` consecutive failures."""
+    """Skip a provider after `threshold` consecutive failures. The first pause is FIRST seconds and each further
+    failure doubles it, up to `cooldown`: a slow moment costs seconds, a long outage is not hammered. A provider
+    that refuses requests is left alone for the whole `cooldown` at once."""
+
+    FIRST = 5
 
     def __init__(self, name: str, threshold: int = 2, cooldown: float = 60):
         self.name, self.threshold, self.cooldown = name, threshold, cooldown
@@ -97,7 +106,8 @@ class Breaker:
             self.fails += 1
             self.last_error = f"{type(err).__name__}: {safe_error(err)}"[:200]
             if self.fails >= self.threshold:
-                self.open_until = time.time() + self.cooldown
+                pause = self.cooldown if _refused(err) else min(self.cooldown, self.FIRST * 2 ** min(self.fails - self.threshold, 10))
+                self.open_until = time.time() + pause
 
     def call(self, fn: Callable[[], Any]) -> Any:
         if not self.available():

@@ -6,7 +6,6 @@ puts. Open interest does not say who is on which side. The answer names the assu
 
 Values are money per 1% move: gamma x open interest x contract size x price squared x 1%.
 """
-import datetime as dt
 import math
 import statistics
 from typing import Dict, List, Optional, Tuple
@@ -22,14 +21,14 @@ GRID = 48              # prices tried when looking for the level where the sign 
 
 def _quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int]:
     """(spot, every listed strike, data time) of an expiry, from the exchange. Raises without a live source."""
-    day = dt.date.fromisoformat(code)
+    day = expiry.code_date(code)
     if inst.nse:
         shut = expiry.session("IN", inst.kind)["state"] == "closed"
         c = nse.chain(inst.nse, inst.nse_type, day, 60 if shut else config.CHAIN_TTL)
         return c["spot"], c["rows"], c.get("as_of") or c["fetched"]
     if inst.kind != "crypto":
         raise market.NoData(f"No exchange reports open interest for {inst.sym} on a free feed, so its gamma exposure is unknown.")
-    c = crypto.bybit_options(inst.sym, config.CHAIN_TTL)
+    c = (crypto.delta_options if code.endswith(expiry.DELTA) else crypto.bybit_options)(inst.sym, config.CHAIN_TTL)
     if day not in c["chains"]:
         raise market.NoData("That expiry is not listed.")
     return market.get_spot(inst)["price"], c["chains"][day], c["fetched"]
@@ -102,7 +101,7 @@ def exposure(inst: Instrument, code: str) -> dict:
         raise market.NoData("That expiry has passed.")
     T = bs.years_to(ts, now)
     root = math.sqrt(T)
-    # NSE counts open interest in lots, Bybit in coins
+    # NSE counts open interest in lots, Bybit and Delta in coins
     book = _book(spot, rows, market._lot(inst) if inst.nse else 1.0)
     if len(book) < 3:
         raise market.NoData("Too few strikes have open interest and a volatility to work out gamma exposure.")
@@ -110,7 +109,7 @@ def exposure(inst: Instrument, code: str) -> dict:
     strikes = [{"k": k, "c": round(c * g * k100, 2), "p": round(-p * g * k100, 2)} for k, iv, c, p in book for g in [_gamma(spot, k, iv, root)]]
     top, low = max(strikes, key=lambda x: x["c"]), min(strikes, key=lambda x: x["p"])
     put, call = _at_delta(spot, rows, T, "P"), _at_delta(spot, rows, T, "C")
-    return {"sym": inst.sym, "expiry": code, "spot": spot, "data_time": when, "venue": "NSE" if inst.nse else "Bybit", "strikes": strikes,
+    return {"sym": inst.sym, "expiry": code, "spot": spot, "data_time": when, "venue": "NSE" if inst.nse else "Delta India" if code.endswith(expiry.DELTA) else "Bybit", "strikes": strikes,
             "net": round(sum(x["c"] + x["p"] for x in strikes), 2), "flip": _flip(spot, book, root), "call_wall": top["k"] if top["c"] else None, "put_wall": low["k"] if low["p"] else None,
             "skew": {"put": round(put, 2), "call": round(call, 2), "gap": round(put - call, 2)} if put and call else None,
             "smile": [[k, round(iv * 100, 2)] for k, iv, _, _ in book]}

@@ -43,7 +43,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from app import assets, auth, config, costs, db, desk, engine, expiry, ledger, market, portfolio, replay, shared, tape
 from app.instruments import ALL, resolve
 from app.net import BREAKERS
-from app.providers import groww, nse
+from app.providers import closes, groww, nse
 from app.security import Guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -76,6 +76,10 @@ def _warm_up() -> None:
     for inst in insts:
         with suppress(Exception):      # a feed that is down is reported when somebody asks for it
             market.get_chain(inst)
+    if any(i.desk == "IN" for i in insts):
+        with suppress(Exception):      # what estimates start from, should a live chain be missing later
+            surface_ready = [closes.latest(x) for x in ("NSE", "BSE")]
+            log.info("daily closing prices: %s", ", ".join(f"{d.day}" if d else "none" for d in surface_ready))
     if any(i.nse for i in insts):
         with suppress(Exception):
             nse.contract_info("RELIANCE", True)      # the monthly expiries every stock shares
@@ -214,7 +218,7 @@ async def chain(request: Request, sym: str = Query(..., max_length=32), expiry: 
 
 
 @app.get("/api/gamma")
-async def gamma_exposure(request: Request, sym: str = Query(..., max_length=32), expiry: str = Query(..., min_length=10, max_length=10, pattern=r"^\d{4}-\d\d-\d\d$")):
+async def gamma_exposure(request: Request, sym: str = Query(..., max_length=32), expiry: str = Query(..., min_length=10, max_length=13, pattern=r"^\d{4}-\d\d-\d\d(T12)?$")):
     """Dealer gamma by strike, flip level, walls and skew of one expiry (app/gamma.py)."""
     try:
         return _answer(request, await shared.GAMMA.get(_inst(sym).sym, expiry), "")

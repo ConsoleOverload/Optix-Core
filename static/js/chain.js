@@ -4,7 +4,7 @@ import { S, getPref, setPref, curDesk } from './state.js';
 import { serverNow } from './api.js';
 import { getChain, expiryInfo } from './pricing.js';
 import { feedStatus, warm, POLL_ACTIVE_MS } from './market.js';
-import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, timeIn, DESKS, cpLabel, motion } from './util.js';
+import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, cutoff, timeIn, DESKS, cpLabel, motion } from './util.js';
 
 let nSide = +getPref('nside', 10);
 let greeks = getPref('greeks', '0') === '1';
@@ -133,7 +133,7 @@ export function renderExpiryBar() {
       }).join('')}
     </div>
     <div class="exp-meta">
-      ${a ? `<span>Expires <b>${esc(expiryLong(a.ts, dk))}</b><span class="tz-full faint"> · cutoff set by ${dk === 'IN' ? 'NSE/BSE' : 'the venue'}</span></span>
+      ${a ? `<span>Expires <b>${esc(expiryLong(a.ts, dk))}</b><span class="tz-full faint"> · ${dk === 'IN' ? 'cutoff set by NSE/BSE' : cutoff(a.code, dk).split(' (')[0]}</span></span>
       <span class="countdown" id="expCountdown" role="timer" aria-label="Time to expiry">${icon('clock', 'ic-sm')}<span></span></span>` : ''}
       ${list.findIndex(x => x.code === S.active[S.und]) < list.length - 1
         ? `<button type="button" class="btn btn-quiet btn-sm" data-next-exp>Next expiry${icon('arrow-right', 'ic-sm')}</button>` : ''}
@@ -162,8 +162,7 @@ export function renderNotices() {
   const items = [];
   const r = S.rollNotice;
   if (r && r.u === u) {
-    const cut = dk === 'IN' ? '15:30 IST' : '08:00 UTC';
-    items.push(`<div class="notice">${icon('hourglass')}<span class="grow">The <b>${esc(shortDate(r.from))}</b> expiry closed at ${cut}, so it can no longer be traded. Now showing <b>${esc(r.to ? shortDate(r.to) : r.toLabel)}</b>. Positions on the closed expiry settle automatically at intrinsic value.</span>
+    items.push(`<div class="notice">${icon('hourglass')}<span class="grow">The <b>${esc(shortDate(r.from))}</b> expiry closed at ${cutoff(r.from, dk)}, so it can no longer be traded. Now showing <b>${esc(r.to ? shortDate(r.to) : r.toLabel)}</b>. Positions on the closed expiry settle automatically at intrinsic value.</span>
       <button type="button" class="btn btn-quiet btn-sm" data-dismiss-roll>Dismiss</button></div>`);
   }
   const a = expiryInfo(u, S.active[u]);
@@ -174,7 +173,7 @@ export function renderNotices() {
     items.push(`<div class="notice">${icon('alert')}<span class="grow">Couldn't refresh ${esc(u)}: ${esc(st.err.msg)} Showing data from ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}. Retrying every ${POLL_ACTIVE_MS / 1000} s.</span>
       <button type="button" class="btn btn-secondary btn-sm" data-retry>${icon('refresh', 'ic-sm')}Retry now</button></div>`);
   } else if (ch && ch.stale) {
-    items.push(`<div class="notice">${icon('alert')}<span class="grow">The data provider is not responding, so the server is showing its last good data from ${esc(timeIn(ch.data_time, dk, true))}.</span></div>`);
+    items.push(`<div class="notice">${icon('alert')}<span class="grow">${esc(ch.source.split(' (')[0])} is not answering right now. These are the last prices received, from ${esc(timeIn(ch.data_time, dk, true))}. Paper Desk keeps asking.</span></div>`);
   }
   for (const n of (ch && ch.notes) || []) items.push(`<div class="notice info">${icon('info')}<span class="grow">${esc(n)}</span></div>`);
   box.hidden = !items.length;

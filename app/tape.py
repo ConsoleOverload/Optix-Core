@@ -140,6 +140,19 @@ def path(sym: str, day: str) -> Tuple[List[Tuple[int, float]], List[str]]:
     return [(r["t"], r["spot"]) for r in rows], sorted(k for k, v in n.items() if v >= 10)
 
 
+def latest(sym: str, code: str) -> Optional[Snap]:
+    """The newest snapshot of an expiry, whatever its day."""
+    if not config.TAPE_DB.exists():
+        return None
+    try:
+        with _tx() as c:
+            r = c.execute("SELECT * FROM snaps WHERE sym=? AND exp=? ORDER BY t DESC LIMIT 1", (sym, code)).fetchone()
+        return Snap(r["t"], r["spot"], r["lot"], None, unpack(r["data"])) if r else None
+    except Exception as e:  # noqa: BLE001 - only ever a help
+        log.warning("could not read the tape for %s: %s", sym, e)
+        return None
+
+
 def at(sym: str, code: str, day: str, t: int) -> Optional[Snap]:
     """The last snapshot of an expiry taken by time t on that day."""
     with _tx() as c:

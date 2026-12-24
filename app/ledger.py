@@ -264,7 +264,7 @@ def _build_page(token: str) -> Optional[str]:
         trades = ""
         if o["detail"]:
             closed = [e for e in (json.loads(t) for t, _ in rows(o["user_id"], d)) if e["k"] in ("close", "settle")][-50:][::-1]
-            name = lambda e: f"{esc(e['u'])} perpetual" if e["c"] == "F" else f"{esc(e['u'])} {e['K']:g} {'CE' if e['c'] == 'C' else 'PE'}, {esc(e.get('exp', ''))}"
+            name = lambda e: f"{esc(e['u'])} perpetual" if e["c"] == "F" else f"{esc(e['u'])} {e['K']:g} {'CE' if e['c'] == 'C' else 'PE'}, {esc(str(e.get('exp', ''))[:10])}"
             trades = ("<h3 class='eyebrow mt'>Last closed trades</h3><div class='ws-body free'><table class='tbl'><thead><tr><th class='l'>Closed (IST)</th><th class='l'>Contract</th><th>Entry</th><th>Exit</th><th>Result</th></tr></thead><tbody>"
                       + "".join(f"<tr><td class='l'>{_when(e['t'], '%d %b %H:%M')}</td><td class='l'>{'Bought' if e['q'] > 0 else 'Sold'} {name(e)}</td><td>{e['e']:,.2f}</td><td>{e['px']:,.2f}</td><td>{pct(e['r'])}</td></tr>" for e in closed) + "</tbody></table></div>")
         state = '<span class="badge pos">Ledger intact, books balance</span>' if a["ok"] else f'<span class="badge neg">Check failed: {esc(a["problem"])}</span>'

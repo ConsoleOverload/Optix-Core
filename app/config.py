@@ -89,6 +89,10 @@ GROWW_ACCESS_TOKEN = os.getenv("GROWW_ACCESS_TOKEN", "").strip()
 DISABLE_NSE = env_bool("DISABLE_NSE", False)
 DISABLE_BINANCE = env_bool("DISABLE_BINANCE", False)
 
+# Closing prices of all options, from the files NSE and BSE publish every evening (about 1.5 MB a day).
+# Estimates start from them when a live chain is missing. 0 to do without.
+DAILY_CLOSES = env_bool("FEATURE_CLOSES", True)
+
 # Extra NSE holidays (comma separated YYYY-MM-DD). Used only by the offline expiry
 # calendar; when NSE is reachable its own expiry list (which already handles holidays) wins.
 EXTRA_NSE_HOLIDAYS = [d.strip() for d in os.getenv("EXTRA_NSE_HOLIDAYS", "").split(",") if d.strip()]

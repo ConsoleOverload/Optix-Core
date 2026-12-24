@@ -85,7 +85,7 @@ export async function pollActive() {
     if (d.rolled_from && requested === d.rolled_from) {
       S.rollNotice = { u, from: d.rolled_from, to: d.expiry, toLabel: d.expiry_label, desk: d.desk };
     }
-    S.active[u] = d.expiry;
+    S.active[u] = d.expiries.some(e => e.code === d.expiry) || !d.expiries.length ? d.expiry : d.expiries[0].code;      // a contract no longer offered: move on
     emit(d.fresh || recovered ? 'chain' : 'chain-same', d);
   } catch (e) {
     if (u !== S.und || e instanceof Moved) return;

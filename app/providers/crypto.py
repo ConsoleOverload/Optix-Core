@@ -1,9 +1,9 @@
-"""Crypto & gold venues: Bybit (primary), Deribit (option fallback), Delta Exchange India
-(perpetual mark fallback), Binance (spot fallback).
+"""Crypto & gold venues: Delta Exchange India (BTC and ETH options, perpetual mark fallback), Bybit (spot,
+perpetuals, SOL options), Deribit (option fallback), Binance (spot fallback).
 
 Bybit v5 public market data gives live option chains for BTC, ETH and SOL with mark price,
 bid/ask, mark IV and Greeks, plus linear perps (incl. XAUTUSDT, a 1-troy-oz gold token).
-All option venues here expire at 08:00 UTC.
+Bybit and Deribit options expire at 08:00 UTC, those of Delta India at 12:00 UTC (17:30 IST).
 """
 import datetime as dt
 import math
@@ -137,6 +137,40 @@ def bybit_options(base: str, ttl: float) -> Dict:
     return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
+def delta_options(base: str, ttl: float) -> Dict:
+    """Same shape as bybit_options, from Delta Exchange India (public, no key). Quoted in USD per coin."""
+    def fetch():
+        j = _delta.call(lambda: get_json(DELTA + "tickers", {"contract_types": "call_options,put_options",
+                                                             "underlying_asset_symbols": base}, timeout=8))
+        out: Dict = {}
+        und = None
+        for t in j.get("result") or []:
+            parts = str(t.get("symbol", "")).split("-")      # C-BTC-53000-251226
+            if len(parts) != 4 or parts[0] not in ("C", "P") or parts[1] != base:
+                continue
+            try:
+                exp, k = dt.datetime.strptime(parts[3], "%d%m%y").date(), float(parts[2])
+            except ValueError:
+                continue
+            q, g = t.get("quotes") or {}, t.get("greeks") or {}
+            und = und or _f(t.get("spot_price"))
+            iv = _f(q.get("mark_iv")) or _f(t.get("mark_vol"))
+            out.setdefault(exp, {}).setdefault(k, {})[parts[0]] = {
+                "mark": _f(t.get("mark_price")),
+                "bid": _f(q.get("best_bid")) or None, "ask": _f(q.get("best_ask")) or None,
+                "ltp": _f(t.get("close")) or None,
+                "iv": iv * 100 if iv else None,
+                "delta": _f(g.get("delta")), "gamma": _f(g.get("gamma")), "theta": _f(g.get("theta")), "vega": _f(g.get("vega")),
+                "oi": _f(t.get("oi")), "volume": _f(t.get("volume")),
+                "chg_pct": _f(t.get("ltp_change_24h")),  # rolling 24h, percent
+            }
+        if not out:
+            raise UpstreamError(f"delta: no options for {base}")
+        return {"chains": out, "underlying": und}
+    hit = CACHE.fetch(("delta_opt", base), ttl, fetch, stale_ttl=90)
+    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
+
+
 def deribit_options(base: str, ttl: float) -> Dict:
     """Same shape as bybit_options. BTC/ETH are inverse (priced in coin) -> converted to USD."""
     currency = base if base in ("BTC", "ETH") else "USDC"
@@ -203,6 +237,17 @@ def dvol_path(currency: str, start_ms: int, end_ms: int) -> List[Tuple[int, floa
 
 
 # ---------- settlement ----------
+DELTA_INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD"}
+
+
+def delta_index_at(base: str, ts_ms: int) -> Optional[float]:
+    """Delta India's index at the end of the minute that ended at ts_ms."""
+    j = _delta.call(lambda: get_json(DELTA + "history/candles", {"symbol": DELTA_INDEX[base], "resolution": "1m",
+                                                                 "start": ts_ms // 1000 - 300, "end": ts_ms // 1000}, timeout=8))
+    rows = [(int(r["time"]), _f(r.get("close"))) for r in j.get("result") or [] if (int(r["time"]) + 60) * 1000 <= ts_ms]
+    return max(rows)[1] if rows else None
+
+
 def index_price_at(symbol: str, ts_ms: int) -> Optional[float]:
     """Bybit index price (1-minute kline close) for the minute ending at ts_ms."""
     def go():

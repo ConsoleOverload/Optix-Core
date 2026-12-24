@@ -286,6 +286,8 @@ class ExpiryCodes(unittest.TestCase):
         fri, sat, last = dt.date(2027, 1, 8), dt.date(2027, 1, 9), dt.date(2027, 1, 29)
         kinds = [e["kind"] for e in expiry.build_expiries([fri, sat, last], "GL", now=0)]
         self.assertEqual(kinds, ["weekly", "daily", "monthly"])
+        kinds = [e["kind"] for e in expiry.build_expiries([last, last + dt.timedelta(days=1), last + dt.timedelta(days=2)], "GL", now=0)]
+        self.assertEqual(kinds, ["monthly", "daily", "daily"])      # a daily one can be the last of its month
         self.assertEqual(expiry.build_expiries([dt.date(2027, 1, 4), last], "IN", now=0)[0]["kind"], "weekly")
 
 

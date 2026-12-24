@@ -1,7 +1,9 @@
 """Expiry calendars and exact expiry timestamps.
 
-NSE/BSE contracts expire at 15:30 IST. Crypto and gold (global desk) expire at 08:00 UTC.
-When an exchange publishes its expiry list (NSE contract-info, Bybit/Deribit instrument lists)
+NSE/BSE contracts expire at 15:30 IST. Crypto and gold (global desk) expire at 08:00 UTC,
+except the contracts of Delta Exchange India (BTC and ETH), which expire at 12:00 UTC = 17:30 IST. An expiry
+code is the date; Delta's carry the hour as well (2026-12-25T12), so both kinds can be held side by side.
+When an exchange publishes its expiry list (NSE contract-info, Delta/Bybit/Deribit instrument lists)
 that list is used; the rule-based calendar here is the offline fallback.
 
 Current NSE rules (since Sep 2025): NIFTY weekly + monthly on Tuesday; BANKNIFTY, FINNIFTY and
@@ -17,6 +19,7 @@ IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 UTC = dt.timezone.utc
 NSE_CUTOFF = dt.time(15, 30)
 GLOBAL_CUTOFF = dt.time(8, 0)
+DELTA_CUTOFF, DELTA = dt.time(12, 0), "T12"      # DELTA ends the code of a Delta India contract
 
 # Fixed-date exchange holidays that fall every year. Moving holidays (Holi, Diwali, ...) are
 # handled by NSE's own expiry list when reachable, or via EXTRA_NSE_HOLIDAYS.
@@ -120,31 +123,33 @@ def _shifted_from(d: dt.date, std_weekday: Optional[int]) -> Optional[dt.date]:
 
 
 def build_expiries(dates: Iterable[dt.date], desk: str, now: Optional[int] = None, limit: int = 10,
-                   std_weekday: Optional[int] = None) -> List[dict]:
+                   std_weekday: Optional[int] = None, delta: bool = False) -> List[dict]:
     """Turn dates into expiry dicts, dropping any whose expiry timestamp has passed.
-    `std_weekday` (NSE: Tuesday, BSE: Thursday) marks holiday-shifted expiries."""
+    `std_weekday` (NSE: Tuesday, BSE: Thursday) marks holiday-shifted expiries.
+    `delta`: contracts of Delta Exchange India."""
+    at = (lambda d: ts_ms(d, DELTA_CUTOFF, UTC)) if delta else (lambda d: ts_for(desk, d))
     now = now if now is not None else now_ms()
     ds = sorted(set(dates))
-    live = [d for d in ds if ts_for(desk, d) > now][:limit]
+    live = [d for d in ds if at(d) > now][:limit]
     last_in_month = {}
     for d in ds:
         last_in_month[(d.year, d.month)] = d
     out = []
     for d in live:
-        if last_in_month[(d.year, d.month)] == d:
+        if desk == "GL" and d.weekday() != 4:
+            kind = "daily"  # crypto lists an expiry every day; weeklies are the Fridays, monthlies the last of them
+        elif (d + dt.timedelta(days=7)).month != d.month if desk == "GL" else last_in_month[(d.year, d.month)] == d:
             kind = "monthly"
-        elif desk == "GL" and d.weekday() != 4:
-            kind = "daily"  # crypto lists an expiry every day; weeklies are the Fridays
         else:
             kind = "weekly"
-        ts = ts_for(desk, d)
+        ts = at(d)
         moved = _shifted_from(d, std_weekday) if desk == "IN" else None
         out.append({
-            "code": d.isoformat(),
+            "code": d.isoformat() + (DELTA if delta else ""),
             "label": d.strftime("%d %b %y"),
             "kind": kind,
             "ts": ts,
-            "tz": "15:30 IST" if desk == "IN" else "08:00 UTC",
+            "tz": "15:30 IST" if desk == "IN" else "12:00 UTC" if delta else "08:00 UTC",
             "shifted_from": moved.isoformat() if moved else None,
         })
     return out
@@ -189,6 +194,11 @@ def session(desk: str, kind: str, now: Optional[int] = None) -> dict:
             "next_ts": _next_nse_open(d + dt.timedelta(days=1))}
 
 
+def code_date(code: str) -> dt.date:
+    """The date in an expiry code (either kind). Raises ValueError for anything else."""
+    return dt.date.fromisoformat(code[:-len(DELTA)] if code.endswith(DELTA) else code)
+
+
 def code_to_ts(code: str, desk: str) -> Optional[int]:
     """Expiry code -> timestamp. Accepts ISO dates plus legacy codes saved by older versions
     (Delta 'DDMMYY' = 12:00 UTC)."""
@@ -197,6 +207,8 @@ def code_to_ts(code: str, desk: str) -> Optional[int]:
     try:
         if len(code) == 10 and code[5:7].isdigit():  # not the ISO week form, e.g. 2026-W01-1
             return ts_for(desk, dt.date.fromisoformat(code))
+        if desk != "IN" and len(code) == 13 and code.endswith(DELTA) and code[5:7].isdigit():
+            return ts_ms(code_date(code), DELTA_CUTOFF, UTC)
         if len(code) == 6 and code.isdigit():
             d = dt.date(2000 + int(code[4:]), int(code[2:4]), int(code[:2]))
             return ts_ms(d, dt.time(12, 0), UTC)

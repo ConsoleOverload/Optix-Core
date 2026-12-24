@@ -22,7 +22,7 @@ HOME = "https://www.nseindia.com/option-chain"
 API = "https://www.nseindia.com/api/"
 LOTS_CSV = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
 
-_br = breaker("nse", threshold=2, cooldown=120)
+_br = breaker("nse", threshold=4, cooldown=120)
 _archive = breaker("nse-archive", threshold=2, cooldown=600)  # separate host: must not pause the chains
 _lock = threading.Lock()
 _slots = threading.BoundedSemaphore(3)      # requests in flight at once
@@ -31,7 +31,9 @@ _sess: Optional[requests.Session] = None
 _sess_at = 0.0
 _last_call = 0.0
 MIN_GAP = 0.35       # seconds between NSE requests
-SESSION_AGE = 240    # refresh cookies every 4 minutes
+SESSION_AGE = 240    # refresh cookies every 4 minutes, in the background
+TIMEOUT = (3, 6)     # NSE usually answers within a second; a request that hangs is better asked again
+_renewing = threading.Lock()
 
 
 def _new_session() -> requests.Session:
@@ -46,6 +48,19 @@ def _new_session() -> requests.Session:
     return s
 
 
+def _renew() -> None:
+    """Get new cookies while requests go on with the old ones."""
+    global _sess, _sess_at
+    if not _renewing.acquire(blocking=False):
+        return
+    try:
+        _sess, _sess_at = _new_session(), time.time()
+    except Exception:  # noqa: BLE001 - the old cookies are used up to twice their age, then _turn asks itself
+        pass
+    finally:
+        _renewing.release()
+
+
 def _turn(renew: bool = False):
     """Wait for this request's turn (they are spaced out) and return the current cookies. The lock is
     held only while waiting or renewing cookies, never while NSE prepares an answer."""
@@ -53,8 +68,11 @@ def _turn(renew: bool = False):
     if not _lock.acquire(timeout=15):
         raise UpstreamError("NSE is not answering right now")
     try:
-        if _sess is None or time.time() - _sess_at > SESSION_AGE or (renew and time.time() - _sess_at > 2):
+        age = time.time() - _sess_at
+        if _sess is None or age > 2 * SESSION_AGE or (renew and age > 2):
             _sess, _sess_at = _new_session(), time.time()
+        elif age > SESSION_AGE:
+            net.ahead(_renew)
         gap = MIN_GAP - (time.time() - _last_call)
         if gap > 0:
             time.sleep(gap)
@@ -70,10 +88,17 @@ def _api(path: str, params: dict) -> dict:
 
     def go():
         with _slots:      # a slow answer holds up its own caller, not everybody
+            renew = False
             for attempt in (0, 1):
-                cookies = _turn(renew=attempt == 1)
-                r = net.get(API + path, params=params, timeout=(4, 10), cookies=cookies,
-                            headers={"Referer": HOME, "Accept": "application/json", "Accept-Language": LANG})
+                cookies = _turn(renew)
+                try:
+                    r = net.get(API + path, params=params, timeout=TIMEOUT, cookies=cookies,
+                                headers={"Referer": HOME, "Accept": "application/json", "Accept-Language": LANG})
+                except (requests.Timeout, requests.ConnectionError):
+                    if attempt == 0:
+                        continue  # one lost request says little: ask once more
+                    raise
+                renew = True
                 if r.status_code in (401, 403) and attempt == 0:
                     continue  # cookies rejected: new session, retry once
                 r.raise_for_status()
@@ -161,7 +186,7 @@ def chain(symbol: str, kind: str, expiry: dt.date, ttl: float) -> Dict:
         if not rows or not spot:
             raise UpstreamError(f"NSE: empty chain for {symbol} {expiry}")
         return {"spot": float(spot), "rows": rows, "as_of": _parse_ts(rec.get("timestamp"))}
-    hit = CACHE.fetch(("nse_chain", symbol, expiry.isoformat()), ttl, fetch, stale_ttl=180)
+    hit = CACHE.fetch(("nse_chain", symbol, expiry.isoformat()), ttl, fetch, stale_ttl=90)
     return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 
 
@@ -208,6 +233,24 @@ def lot_sizes() -> Dict[str, float]:
         return val
     except Exception:
         return {}
+
+
+def index_price(symbol: str, ttl: float) -> dict:
+    """{'price', 'time', 'fetched', 'stale'} of an index, from NSE's list of all indices."""
+    def fetch():
+        j = _api("allIndices", {})
+        out = {x.get("indexSymbol"): x.get("last") for x in j.get("data") or [] if x.get("last")}
+        if not out:
+            raise UpstreamError("NSE: empty index list")
+        try:
+            t = dt.datetime.strptime(str(j.get("timestamp")), "%d-%b-%Y %H:%M").replace(tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        except ValueError:
+            t = None
+        return {"last": out, "time": int(t.timestamp() * 1000) if t else None}
+    hit = CACHE.fetch(("nse_indices",), ttl, fetch, stale_ttl=180)
+    if symbol not in hit.value["last"]:
+        raise UpstreamError(f"NSE: no index {symbol}")
+    return {"price": float(hit.value["last"][symbol]), "time": hit.value["time"], "fetched": hit.at_ms, "stale": hit.stale}
 
 
 def strikes_near(all_strikes: List[float], spot: float, n: int) -> List[float]:

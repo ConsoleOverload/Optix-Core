@@ -3,7 +3,7 @@ import { S } from './state.js';
 import { clearJournal, setNote } from './trade.js';
 import { dialog, toast } from './ui.js';
 import { openReview } from './coach.js';
-import { $, esc, icon, money, px, qty, tone, contract, shortDate, duration, localDateTime, DESKS, cpLabel, strike, safeCell, toCsv, keepFocus } from './util.js';
+import { $, esc, icon, money, px, qty, tone, contract, shortDate, isoCode, duration, localDateTime, DESKS, cpLabel, strike, safeCell, toCsv, keepFocus } from './util.js';
 
 export const KIND_NAMES = {
   manual: 'Manual exit', exit_all: 'Exit all', stop: 'Stop-loss', target: 'Target',
@@ -205,7 +205,7 @@ async function exportRows(dk, list) {
   const rows = list.map(x => ({
     'Closed (local time)': localDateTime(x.t1), 'Opened (local time)': x.t0 ? localDateTime(x.t0) : '', Desk: D.name, Currency: D.code,
     Underlying: x.u, Contract: contract(x), Type: cpLabel(x.c), Strike: x.c === 'F' ? '' : strike(x.K),
-    Expiry: x.c === 'F' ? 'Perpetual' : (x.exp || x.expLabel || ''), Side: x.q > 0 ? 'BUY' : 'SELL', Quantity: Math.abs(x.q),
+    Expiry: x.c === 'F' ? 'Perpetual' : (isoCode(x.exp) || x.expLabel || ''), Side: x.q > 0 ? 'BUY' : 'SELL', Quantity: Math.abs(x.q),
     'Entry price': +(+x.e).toFixed(6), 'Exit price': +(+x.x).toFixed(6), [`P&L (${D.code})`]: +(+x.pl).toFixed(2), [`Charges (${D.code})`]: +(+x.fee || 0).toFixed(2),
     'Held (hours)': x.t0 ? +((x.t1 - x.t0) / 36e5).toFixed(2) : '', 'Exit type': KIND_NAMES[classify(x)], 'Exit details': x.n || '', Note: x.note || '',
   }));

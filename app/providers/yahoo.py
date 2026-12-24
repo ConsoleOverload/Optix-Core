@@ -1,8 +1,9 @@
 """Yahoo Finance v8 chart endpoint (no key, no crumb). Used for NSE/BSE spot, India VIX,
 gold futures, CBOE Gold VIX and as a last-resort crypto spot."""
 import math
+import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from ..net import CACHE, Breaker, breaker, get_json
@@ -16,22 +17,54 @@ def _chart(ticker: str, br: Breaker = _br, **params) -> dict:
     def go():
         j = get_json(BASE + quote(ticker, safe=""), params=params, timeout=8)
         res = (j.get("chart") or {}).get("result")
-        if not res:
-            err = (j.get("chart") or {}).get("error") or {}
-            raise ValueError(f"yahoo {ticker}: {err.get('description') or 'no data'}")
-        return res[0]
-    return br.call(go)
+        return res[0] if res else (j.get("chart") or {}).get("error") or {}
+    r = br.call(go)
+    if "meta" not in r:      # Yahoo answered, but has nothing for this ticker: no reason to pause the others
+        raise ValueError(f"yahoo {ticker}: {r.get('description') or 'no data'}")
+    return r
+
+
+# Prices asked for at about the same time travel in one request: a page with ten stocks makes one, not ten.
+SPARK = "https://query1.finance.yahoo.com/v8/finance/spark"
+_batch = threading.Lock()
+_asked: Dict[str, float] = {}              # ticker -> last asked for
+_got: Dict[str, Tuple[float, dict]] = {}   # ticker -> (received, price)
+SHARE, RECENT, MOST = 2.0, 20.0, 20
+
+
+def _together(ticker: str) -> Optional[dict]:
+    """The ticker's price from a shared request, or None if Yahoo left it out of the answer."""
+    _asked[ticker] = time.time()
+    with _batch:
+        now = time.time()
+        if now - _got.get(ticker, (0, None))[0] < SHARE:
+            return _got[ticker][1]
+        for t in [t for t, at in _asked.items() if now - at > RECENT]:
+            _asked.pop(t, None), _got.pop(t, None)
+        names = [ticker, *sorted((t for t in list(_asked) if t != ticker), key=lambda t: -_asked.get(t, 0))[:MOST - 1]]
+        j = _br.call(lambda: get_json(SPARK, params={"symbols": ",".join(names), "range": "1d", "interval": "5m"}, timeout=6))
+        now = time.time()
+        for t in names:
+            r = j.get(t) if isinstance(j, dict) else None
+            px = (r or {}).get("fulldayPrice")
+            if px:
+                times = r.get("timestamp") or []
+                _got[t] = (now, {"price": float(px), "time": int((times[-1] if times else now) * 1000)})
+        return _got[ticker][1] if _got.get(ticker, (0, None))[0] == now else None
 
 
 def quote_price(ticker: str, ttl: float = 8) -> dict:
-    """{'price', 'time' (last trade, ms), 'currency', 'fetched' (ms), 'stale'}"""
+    """{'price', 'time' (last trade, ms), 'fetched' (ms), 'stale'}"""
     def fetch():
+        got = _together(ticker)
+        if got:
+            return got
         r = _chart(ticker, range="1d", interval="5m")
         m = r.get("meta") or {}
         px = m.get("regularMarketPrice")
         if px is None:
             raise ValueError(f"yahoo {ticker}: no price")
-        return {"price": float(px), "time": int((m.get("regularMarketTime") or time.time()) * 1000), "currency": m.get("currency")}
+        return {"price": float(px), "time": int((m.get("regularMarketTime") or time.time()) * 1000)}
     hit = CACHE.fetch(("yq", ticker), ttl, fetch)
     return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
 

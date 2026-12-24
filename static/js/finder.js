@@ -220,7 +220,7 @@ export async function open() {
         if (x.b != null) f('fiB').value = round(x.b, S0);
         if (x.risk) f('fiRisk').value = x.risk;
         if (x.sure) { f('fiSure').value = x.sure * 100; st0.sureSet = true; }
-        if (x.by) { const e = live.find(q => { const [, m, day] = q.code.split('-').map(Number); return m > x.by[0] || (m === x.by[0] && day >= x.by[1]); }) || live[live.length - 1]; f('fiExp').value = e.code; }
+        if (x.by) { const e = live.find(q => { const [, m, day] = q.code.slice(0, 10).split('-').map(Number); return m > x.by[0] || (m === x.by[0] && day >= x.by[1]); }) || live[live.length - 1]; f('fiExp').value = e.code; }
         soon();
       });
       d.addEventListener('click', ev => {

@@ -11,8 +11,8 @@ const PARTS = [['dir', 'Price movement'], ['time', 'Time passing'], ['vol', 'Vol
 const PHRASE = { dir: 'the price move', time: 'time passing', vol: 'the change in implied volatility', other: 'the gap between buying and selling prices', fee: 'charges' };
 
 function expiryTs(code, dk) {
-  let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(code || '');
-  if (m) return Date.UTC(+m[1], m[2] - 1, +m[3], dk === 'IN' ? 10 : 8);     // 15:30 IST or 08:00 UTC
+  let m = /^(\d{4})-(\d{2})-(\d{2})(T12)?$/.exec(code || '');
+  if (m) return Date.UTC(+m[1], m[2] - 1, +m[3], dk === 'IN' ? 10 : m[4] ? 12 : 8);     // 15:30 IST; 12:00 UTC on Delta India, else 08:00 UTC
   m = /^(\d{2})(\d{2})(\d{2})$/.exec(code || '');
   return m ? Date.UTC(2000 + +m[3], m[2] - 1, +m[1], 12) : null;
 }
