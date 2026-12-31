@@ -170,10 +170,10 @@ table { border-collapse: collapse; }
 .btn-quiet:not(:disabled):hover { background: var(--row-hover); color: var(--ink); }
 .btn-danger { background: var(--raised); border-color: color-mix(in srgb, var(--neg) 45%, var(--line)); color: var(--neg); }
 .btn-danger:not(:disabled):hover { background: var(--neg-soft); }
-.btn-danger-solid { background: var(--neg); color: #fff; }
+.btn-danger-solid { background: var(--neg); color: var(--accent-ink); }
 .btn-danger-solid:not(:disabled):hover { filter: brightness(.94); }
-.btn-buy { background: var(--pos); color: #fff; }
-.btn-sell { background: var(--neg); color: #fff; }
+.btn-buy { background: var(--pos); color: var(--accent-ink); }
+.btn-sell { background: var(--neg); color: var(--accent-ink); }
 .btn-buy:not(:disabled):hover, .btn-sell:not(:disabled):hover { filter: brightness(.94); }
 .btn-sm { min-height: 28px; padding: 4px 10px; font-size: 12px; }
 .btn-lg { min-height: 42px; padding: 10px 18px; font-size: 14px; }
@@ -238,8 +238,8 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; 
 .seg button[aria-pressed="true"], .seg button[aria-selected="true"], .seg button[aria-checked="true"] {
   background: var(--raised); color: var(--ink); box-shadow: var(--shadow-1);
 }
-.seg.side button[aria-pressed="true"][data-side="1"] { background: var(--pos); color: #fff; }
-.seg.side button[aria-pressed="true"][data-side="-1"] { background: var(--neg); color: #fff; }
+.seg.side button[aria-pressed="true"][data-side="1"] { background: var(--pos); color: var(--accent-ink); }
+.seg.side button[aria-pressed="true"][data-side="-1"] { background: var(--neg); color: var(--accent-ink); }
 
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
 .check input { width: 15px; height: 15px; accent-color: var(--accent); margin: 0; }
@@ -457,7 +457,13 @@ main:focus { outline: none; }
 .tv-bar a.chip { text-decoration: none; }
 .tv-form { display: flex; gap: 6px; }
 .tv-form .input { width: 170px; }
-.tv-box { height: 420px; border-top: 1px solid var(--line); }
+.tv-box { position: relative; height: 420px; border-top: 1px solid var(--line); }
+.tv-box > .tv-shield { position: absolute; inset: 0; z-index: 2; display: flex; align-items: flex-end; justify-content: center; padding: 0 0 46px; border: 0; background: none; cursor: pointer; }
+.tv-shield span { padding: 6px 14px; border-radius: 999px; background: var(--ink); color: var(--canvas); font-size: 12px; font-weight: 650; opacity: 0; transition: opacity .15s; }
+.tv-shield:hover span, .tv-shield:focus-visible span { opacity: .55; }
+.tv-shield.hint span { opacity: .92; }
+.tv-box.in-use .tv-shield { display: none; }
+.tv-box.in-use { box-shadow: inset 0 0 0 2px var(--accent); }
 .tv-box > div { width: 100%; height: 100%; }
 
 /* expiry bar */
@@ -480,7 +486,7 @@ main:focus { outline: none; }
 /* option chain */
 .chain-wrap { overflow: auto; max-height: max(440px, calc(100vh - 300px)); position: relative; scroll-behavior: smooth; }
 @media (prefers-reduced-motion: reduce) { .chain-wrap { scroll-behavior: auto; } }
-table.chain { width: 100%; font-size: 12.5px; }
+table.chain { width: 100%; font-size: 12.5px; border-collapse: separate; border-spacing: 0; }      /* collapsed borders leave a gap between the sticky header rows */
 .chain th, .chain td { padding: 0 8px; height: 30px; text-align: right; white-space: nowrap; }
 .chain thead th { position: sticky; z-index: 3; background: var(--surface); font-size: 10.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 .chain thead tr:first-child th { top: 0; height: 26px; border-bottom: 1px solid var(--line); }
@@ -497,8 +503,29 @@ table.chain { width: 100%; font-size: 12.5px; }
   background: var(--sunken); border-inline: 1px solid var(--line); min-width: 84px;
 }
 .chain thead th.k { z-index: 4; background: var(--sunken); }
-.chain tr.atm td.k { color: var(--brass); box-shadow: inset 3px 0 0 var(--brass), inset -3px 0 0 var(--brass); }
-.chain .atm-tag { display: block; font-size: 9px; letter-spacing: .08em; font-weight: 800; color: var(--brass); line-height: 1; margin-top: -2px; }
+.chain tr.atm th.k { color: color-mix(in srgb, var(--brass) 75%, var(--ink)); box-shadow: inset 3px 0 0 var(--brass), inset -3px 0 0 var(--brass); }
+.chain .atm-tag { display: block; font-size: 9px; letter-spacing: .08em; font-weight: 800; color: inherit; line-height: 1; margin-top: -2px; }
+/* what the user has at a strike: filled = being bought or sold in the ticket, outlined = held, dotted = waiting order */
+.chain td[data-mark="buying"], .chain tbody tr:hover td[data-mark="buying"] { background: color-mix(in srgb, var(--pos) 24%, var(--surface)); color: var(--ink); }
+.chain td[data-mark="selling"], .chain tbody tr:hover td[data-mark="selling"] { background: color-mix(in srgb, var(--neg) 22%, var(--surface)); color: var(--ink); }
+.chain td[data-mark="holding long"] { --mk: var(--pos); }
+.chain td[data-mark="holding short"] { --mk: var(--neg); }
+.chain td[data-mark^="holding"] { background: linear-gradient(var(--mk), var(--mk)) top / 100% 1.5px no-repeat, linear-gradient(var(--mk), var(--mk)) bottom / 100% 1.5px no-repeat, color-mix(in srgb, var(--mk) 8%, var(--surface)); }
+.chain td[data-mark="waiting"] { background: color-mix(in srgb, var(--brass) 9%, var(--surface)); }
+.chain td[data-mark$="ing"] .bs { opacity: 1; }
+.bs .b[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--pos); }
+.bs .s[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--neg); }
+.chain th.k { padding: 0 4px; }
+.kw { min-width: max-content; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px; }      /* equal sides: strikes stay in line */
+.mks { display: inline-flex; gap: 3px; justify-self: start; }
+.mks.p { justify-self: end; }
+.mk { display: inline-block; padding: 2px 5px; border-radius: 4px; border: 1.5px solid transparent; font-size: 10px; line-height: 1.15; font-weight: 800; letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+.mk.buy { background: var(--pos); color: var(--accent-ink); }
+.mk.sell { background: var(--neg); color: var(--accent-ink); }
+.mk.own { background: var(--surface); border-color: currentColor; }
+.mk.own.long { color: var(--pos); }
+.mk.own.short { color: var(--neg); }
+.mk.wait { background: var(--surface); color: var(--brass); border: 1.5px dashed var(--brass); }
 .chain td.mark { font-weight: 650; color: var(--ink); }
 .chain td.mark .iv { display: block; font-size: 10px; color: var(--faint); font-weight: 500; line-height: 1; }
 .chain td.puts-side { text-align: left; }
@@ -511,12 +538,13 @@ table.chain { width: 100%; font-size: 12.5px; }
 .qbtn:hover { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line-2); }
 .qbtn.bid:hover { color: var(--neg); }
 .qbtn.ask:hover { color: var(--pos); }
-.bs { display: inline-flex; gap: 3px; opacity: .55; transition: opacity .12s; }
-.chain tr:hover .bs, .chain tr:focus-within .bs, .bs:focus-within { opacity: 1; }
-@media (hover: none) { .bs { opacity: 1; } }
-.bs button { width: 22px; height: 22px; border: 0; border-radius: 4px; font-size: 11px; font-weight: 800; color: #fff; padding: 0; }
-.bs .b { background: var(--pos); }
-.bs .s { background: var(--neg); }
+/* a soft tint until the row is pointed at, then solid: always readable, which fading them was not */
+.bs { display: inline-flex; gap: 3px; }
+.bs .b { --solid: var(--pos); --soft: var(--pos-soft); }
+.bs .s { --solid: var(--neg); --soft: var(--neg-soft); }
+.bs button { width: 22px; height: 22px; border: 0; border-radius: 4px; font-size: 11px; font-weight: 800; color: var(--solid); background: var(--soft); padding: 0; transition: background .12s, color .12s; }
+.chain tr:hover .bs button, .chain tr:focus-within .bs button { background: var(--solid); color: var(--accent-ink); }
+@media (hover: none) { .bs button { background: var(--solid); color: var(--accent-ink); } }
 .chain td.act { padding: 0 6px; width: 1%; }
 .chain-foot { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
 .chain-foot b { color: var(--ink-2); font-weight: 600; }
@@ -545,7 +573,7 @@ table.chain { width: 100%; font-size: 12.5px; }
 .legs { display: flex; flex-direction: column; gap: 6px; }
 .leg { display: grid; grid-template-columns: auto 1fr auto auto; grid-template-areas: "side what lots x" "side px px x"; gap: 4px 8px; align-items: center; padding: 8px; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--raised); }
 .leg .side { grid-area: side; align-self: stretch; }
-.leg .side button { height: 100%; min-width: 50px; border: 0; border-radius: var(--r-s); font-size: 11px; font-weight: 800; letter-spacing: .04em; color: #fff; }
+.leg .side button { height: 100%; min-width: 50px; border: 0; border-radius: var(--r-s); font-size: 11px; font-weight: 800; letter-spacing: .04em; color: var(--accent-ink); }
 .leg .side .buy { background: var(--pos); }
 .leg .side .sell { background: var(--neg); }
 .leg .what { grid-area: what; display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
@@ -735,6 +763,8 @@ dialog.dialog::backdrop { background: rgba(9, 14, 12, .45); backdrop-filter: blu
 .rp-acts li { display: flex; align-items: baseline; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--hair); }
 .rp-acts li span { flex: 1; overflow-wrap: anywhere; }
 .rp-start { display: grid; grid-template-columns: minmax(0, 1fr) 150px auto; gap: 10px; align-items: end; margin-top: 14px; }
+.rp-src { grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 8px 0 4px; font-size: 12.5px; }
+.rp-src dd { text-align: left; font-weight: 500; }
 .rp-list { list-style: none; margin: 6px 0 0; padding: 0; max-height: 210px; overflow: auto; position: relative; }
 .rp-list li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--hair); font-size: 13px; }
 .rp-list li > span { flex: 1; }
@@ -823,6 +853,8 @@ body[data-replay="IN"] [data-desk="GL"], body[data-replay="GL"] [data-desk="IN"]
   .mkt-px .px { font-size: 21px; }
   .mkt-stats { gap: 6px 16px; }
   .chain-wrap { max-height: none; }
+  .kw { gap: 3px; }
+  .mk { padding: 2px 3px; font-size: 9.5px; }
   .chain-wrap.scroll-hint { box-shadow: inset -14px 0 12px -12px rgba(0,0,0,.25); }
   .toolbar label.field { min-width: calc(50% - 6px); flex: 1; }
   .sim-foot { padding-bottom: 80px; }
@@ -1014,3 +1046,7 @@ body.auth { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1
   .auth-story .auth-points, .auth-figure { display: none; }
   .auth-pane { padding: 24px 18px 40px; align-items: flex-start; }
 }
+
+/* a short message on a page of its own (Zerodha's sign-in) */
+.note-page { max-width: 460px; margin: 18vh auto 0; padding: 28px; border: 1px solid var(--line); border-radius: var(--r-l, 14px); background: var(--surface); }
+.note-page h1 { font: 650 22px/1.25 var(--font-display); margin: 0 0 10px; }

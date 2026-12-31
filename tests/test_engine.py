@@ -298,7 +298,7 @@ class Gamma(unittest.TestCase):
         return {float(k): {"C": {"iv": 20.0, "oi": calls.get(k, 0)}, "P": {"iv": 22.0, "oi": puts.get(k, 0)}} for k in range(90, 111)}
 
     def exposure(self, calls, puts, spot=100.0):
-        with mock.patch.object(gamma, "_quotes", return_value=(spot, self.rows(calls, puts), 5)), mock.patch.object(market, "_lot", return_value=10), \
+        with mock.patch.object(gamma, "_quotes", return_value=(spot, self.rows(calls, puts), 5, "NSE")), mock.patch.object(market, "_lot", return_value=10), \
              mock.patch.object(expiry, "now_ms", return_value=expiry.nse_ts(dt.date(2029, 12, 1))):
             return gamma.exposure(BY_SYM["NIFTY"], self.CODE)
 
@@ -425,7 +425,7 @@ class Audit(unittest.TestCase):
     def test_sensex_model_prices_stand_in_only_without_a_feed(self):
         px, ch = engine.Prices(OPEN), chain("SENSEX", live=False, data_time=OPEN)
         for on, ok in ((False, True), (True, False)):
-            with mock.patch.object(engine.groww, "enabled", return_value=on):
+            with mock.patch.object(engine.brokers, "enabled", return_value=[1] if on else []):
                 self.assertEqual(px.usable(BY_SYM["SENSEX"], ch), ok)
         self.assertFalse(px.usable(BY_SYM["NIFTY"], chain("NIFTY", live=False, data_time=OPEN)))
 

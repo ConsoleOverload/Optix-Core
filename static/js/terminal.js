@@ -31,6 +31,7 @@ export function initTerminal() {
   initTicket();
   initWorkspace();
   on('pick-expiry', showExpiry);
+  for (const ev of ['basket', 'portfolio']) on(ev, () => { if (S.view === 'terminal') updateChain(); });      // strikes bought, sold or held are marked in the chain
   $('#tvTabs').addEventListener('click', e => { const b = e.target.closest('[data-tv]'); if (b) { tvPick = b.dataset.tv; updateChart(); } });
   $('#tvForm').addEventListener('submit', e => {
     e.preventDefault();
@@ -40,6 +41,7 @@ export function initTerminal() {
     updateChart();
   });
   $('#tvClose').addEventListener('click', () => setChart(false));
+  guardChart();
   $('#btnImportLegacy').addEventListener('click', async e => {
     const b = e.currentTarget;
     b.disabled = true; b.setAttribute('aria-busy', 'true');
@@ -208,6 +210,23 @@ function setChart(on) {
   const b = $('#mChart');
   if (b) b.setAttribute('aria-pressed', String(on));
   if (on) updateChart(); else { $('#tvInner').innerHTML = ''; tvFor = ''; }
+}
+/** TradingView's chart takes the wheel (and, on a phone, the finger) for zooming, so the page would stop scrolling as
+ *  soon as the pointer passes over it. A clear pane lies on top until the chart is clicked, and comes back when the
+ *  pointer leaves: then the wheel scrolls the page again. */
+function guardChart() {
+  const box = $('#tvBox'), pane = $('#tvShield');
+  let hint;
+  const use = on => { box.classList.toggle('in-use', on); pane.tabIndex = on ? -1 : 0; };
+  pane.addEventListener('click', () => use(true));
+  pane.addEventListener('wheel', () => {
+    pane.classList.add('hint');
+    clearTimeout(hint);
+    hint = setTimeout(() => pane.classList.remove('hint'), 1400);
+  }, { passive: true });
+  box.addEventListener('pointerleave', e => { if (e.pointerType !== 'touch') use(false); });
+  document.addEventListener('pointerdown', e => { if (!box.contains(e.target)) use(false); }, { passive: true });
+  document.addEventListener('scroll', () => { if (box.classList.contains('in-use') && !box.matches(':hover')) use(false); }, { passive: true });
 }
 /** TradingView does not let other sites embed NSE or Gift City charts; those open on tradingview.com. */
 const canEmbed = v => !/^(NSE|NSEIX):/.test(v);

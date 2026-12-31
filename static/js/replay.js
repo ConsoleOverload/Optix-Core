@@ -159,24 +159,43 @@ export function offerResume(s) {
   $('#view-terminal').prepend(box);
 }
 
+const HOW = { recorded: 'recorded quotes', trades: 'real trades', daily: 'real open and close', model: 'estimated' };
+/** Sessions by month, newest first, each with what its option prices are. */
+function sessionList(days) {
+  const months = new Map();
+  for (const d of days) { const m = d.day.slice(0, 7); if (!months.has(m)) months.set(m, []); months.get(m).push(d); }
+  return [...months].map(([m, list]) => `<optgroup label="${esc(dfmt(Date.parse(m + '-01T00:00:00Z'), { month: 'long', year: 'numeric' }, 'UTC'))}">${list.map(d =>
+    `<option value="${d.day}">${esc(dayName(d.day, false))} · ${HOW[d.how] || HOW.model}${d.expiry ? ' · expiry day' : ''}</option>`).join('')}</optgroup>`).join('');
+}
+/** Where the prices come from, in words: only the kinds this list has. */
+export function sourceText(c) {
+  const has = k => c.days.some(d => d.how === k), IN = c.desk === 'IN', x = c.sym === 'SENSEX' ? 'BSE' : 'NSE';
+  const row = (k, text) => (has(k) ? `<dt>${HOW[k][0].toUpperCase()}${HOW[k].slice(1)}</dt><dd>${text}</dd>` : '');
+  return `<dl class="kv rp-src">${row('recorded', 'What this server saw during the session, once a minute, with bid and ask.')}
+    ${row('trades', `What each option really traded at, minute by minute (${c.who}).`)}
+    ${row('daily', `Every option's real opening and closing price, from ${x}'s official file of that day. The minutes between are estimated along the real path of ${esc(c.sym)}.`)}
+    ${row('model', IN ? `The real path of ${esc(c.sym)} with option prices estimated from India VIX.` : `The real path of ${esc(c.sym)} with option prices estimated from a volatility index.`)}</dl>`;
+}
+
 /** The start dialog. */
 export async function open() {
   if (S.replay) return;
   let c;
   try { c = await api('GET', '/api/replay/choices?sym=' + encodeURIComponent(S.und)); } catch (e) { toast(e.message, { kind: 'warn' }); return; }
   if (!c.days.length) { toast(`There is no past session of ${S.und} to replay right now. Try NIFTY or BTC.`, { kind: 'warn' }); return; }
-  const IN = c.desk === 'IN', real = c.days.some(d => d.src === 'recorded'), i = S.inst[c.sym];
+  const IN = c.desk === 'IN', i = S.inst[c.sym];
   const times = IN ? ['09:16', '09:30', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00'] : ['00:01', '04:00', '08:00', '12:00', '16:00', '20:00'];
   let started = null, then = null;
   const ok = await dialog({
     title: 'Time Machine', wide: true, confirm: 'Start practising', focus: 'select[name="day"]',
     body: `<p>Trade a past session of <b>${esc(i.name)}</b> as it happened, minute by minute. Go back whenever you like and try another decision: each attempt is kept, so you can compare them. It uses a desk of its own and never touches your real ones.</p>
-      <div class="rp-start"><label class="field">Session<select class="select" name="day">${c.days.map(d =>
-        `<option value="${d.day}">${esc(dayName(d.day))}${d.expiry ? ' · expiry day' : ''}${d.src === 'recorded' ? ' · recorded quotes' : ''}</option>`).join('')}</select></label>
+      <div class="rp-start"><label class="field">Session<select class="select" name="day">${sessionList(c.days)}</select></label>
         <label class="field">Start at (${DESKS[c.desk].tzLabel})<select class="select" name="at">${times.map(t => `<option ${t === (IN ? '09:30' : '08:00') ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
         <button type="button" class="btn btn-secondary" id="rpAny">Surprise me</button></div>
-      <p class="faint mt-s">${real ? 'Sessions marked <b>recorded quotes</b> replay what the exchange showed, bid and ask included. The others use' : 'Uses'} the real price of ${esc(c.sym)} with option prices estimated by the model; past option quotes are not published for free.
-        ${IN ? 'This server records NIFTY and BANKNIFTY quotes while it runs in market hours, so real ones build up from now on.' : ''}</p>
+      <h3 class="eyebrow mt">Where the prices come from</h3>
+      <p class="faint mt-0">${c.days.length} sessions, back to ${esc(dayName(c.days[c.days.length - 1].day))}. ${esc(c.sym)} itself always moves as it really did.</p>
+      ${sourceText(c)}
+      ${IN && c.kept.length ? `<p class="faint">While it runs, this server keeps the real prices of ${esc(c.kept.join(', '))} from every session, for ${c.keep} days.</p>` : ''}
       ${c.sessions.length ? `<h3 class="eyebrow mt">Your practice sessions</h3><ul class="rp-list">${c.sessions.map(s => `<li><span><b>${esc(s.sym)}</b> ${esc(dayName(s.day))} <span class="faint">${s.tries} attempt${s.tries > 1 ? 's' : ''}, best</span> <b class="${tone(s.best)}">${money(s.best, s.desk, { sign: true })}</b></span>
         <button type="button" class="btn btn-secondary btn-sm" data-reopen="${s.id}">Open</button><button type="button" class="icon-btn sm" data-drop="${s.id}" aria-label="Delete the session of ${esc(s.sym)}, ${esc(dayName(s.day))}">${icon('trash')}</button></li>`).join('')}</ul>` : ''}`,
     onOpen: d => {

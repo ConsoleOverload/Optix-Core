@@ -42,7 +42,7 @@ export function rowFor(u, exp, K) {
 }
 export const quote = (u, K, c, exp) => { const r = rowFor(u, exp, K); return r ? r[c] : null; };
 export const atmIv = (u, exp) => { const ch = getChain(u, exp) || anyChain(u); return ch ? ch.atm_iv / 100 : 0.2; };
-export const lotOf = u => { const ch = anyChain(u); return ch ? ch.lot : (S.inst[u] ? S.inst[u].lot : 1); };
+export const lotOf = (u, exp) => { const ch = (exp && getChain(u, exp)) || anyChain(u); return ch ? ch.lot : (S.inst[u] ? S.inst[u].lot : 1); };
 
 /** Mark with provenance: {v, src} where src is exchange | mid | last | model | intrinsic | spot. */
 export function priceInfo(u, K, c, exp, expTs) {
@@ -100,7 +100,7 @@ export function closedReason(u) {
   const ch = anyChain(u) || Object.values(S.chains).find(c => c.desk === 'IN');
   if (!ch || !ch.session) return 'Waiting for the market status.';
   const { state, next_ts: next } = ch.session;
-  if (state !== 'open') return `NSE and BSE trade from 09:15 to 15:30 IST. The market opens ${next ? expiryLong(next, 'IN') : 'on the next trading day'}.`;
+  if (state !== 'open') return `NSE and BSE options trade from 09:15 to 15:45 IST. The market opens ${next ? expiryLong(next, 'IN') : 'on the next trading day'}.`;
   if (serverNow() - (ch.data_time || 0) > 15 * 60e3) return 'NSE and BSE prices are not updating right now, so orders are on hold. The exchange may be on holiday.';
   return null;
 }

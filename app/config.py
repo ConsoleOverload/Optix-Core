@@ -79,11 +79,35 @@ SPOT_TTL = env_num("SPOT_TTL", 5, 1, 600)
 # Optional free-tier key (not required). If set, Twelve Data is tried for XAU/USD spot first.
 TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 
-# Optional Groww market data (needs `pip install growwapi` and a Groww Live Data plan). Used only to
-# read option chains: SENSEX first, and NSE names when NSE itself is unreachable.
-GROWW_API_KEY = os.getenv("GROWW_API_KEY", "").strip()
-GROWW_API_SECRET = os.getenv("GROWW_API_SECRET", "").strip()
-GROWW_ACCESS_TOKEN = os.getenv("GROWW_ACCESS_TOKEN", "").strip()
+# Live prices of NSE and BSE options from your own broker account, tried in the order of BROKERS before NSE's website.
+# Only prices are read: nothing here places, changes or even looks at an order. A broker without credentials is skipped.
+#   Upstox   UPSTOX_TOKEN: the read-only "Analytics Token", free, made once a year
+#   Groww    GROWW_API_KEY with GROWW_TOTP_SECRET (nothing to do each day) or with GROWW_API_SECRET (approve the key
+#            each morning), or a daily GROWW_ACCESS_TOKEN. Needs Groww's paid API plan: the free one has no prices
+#   Zerodha  KITE_API_KEY and KITE_API_SECRET (sign in each morning at /connect/zerodha), or a daily KITE_ACCESS_TOKEN.
+#            Needs the paid Connect plan: the free Personal one has no prices
+_secret = lambda name: os.getenv(name, "").strip()
+UPSTOX_TOKEN = _secret("UPSTOX_TOKEN")
+GROWW_API_KEY, GROWW_API_SECRET = _secret("GROWW_API_KEY"), _secret("GROWW_API_SECRET")
+GROWW_TOTP_SECRET, GROWW_ACCESS_TOKEN = _secret("GROWW_TOTP_SECRET"), _secret("GROWW_ACCESS_TOKEN")
+KITE_API_KEY, KITE_API_SECRET, KITE_ACCESS_TOKEN = _secret("KITE_API_KEY"), _secret("KITE_API_SECRET"), _secret("KITE_ACCESS_TOKEN")
+_CREDENTIALS = ("TWELVE_DATA_KEY", "UPSTOX_TOKEN", "GROWW_API_KEY", "GROWW_API_SECRET", "GROWW_TOTP_SECRET", "GROWW_ACCESS_TOKEN",
+                "KITE_API_KEY", "KITE_API_SECRET", "KITE_ACCESS_TOKEN")
+
+
+def credentials() -> set:
+    """Every key and token from the settings, so that they can be kept out of logs and answers."""
+    return {v for name in _CREDENTIALS if (v := globals()[name])}
+
+
+BROKERS = [b.strip().lower() for b in os.getenv("BROKERS", "groww,zerodha,upstox").split(",") if b.strip()]
+# 1 = prices of Indian instruments come from the broker or not at all: never from NSE's website, Yahoo or an estimate
+BROKER_ONLY = env_bool("BROKER_ONLY", False)
+BROKER_TTL = env_num("BROKER_TTL", 1.5, 1, 600)      # seconds a broker's chain is kept while the market is open
+
+# Upstox lets everybody read its price history, without a login. The Time Machine uses it, and so do estimates of
+# SENSEX options. Upstox allows private use only: set this to 0 on a server that other people use.
+OPEN_HISTORY = env_bool("FEATURE_OPEN_HISTORY", True)
 
 # Turn individual upstreams off (e.g. if blocked on your network)
 DISABLE_NSE = env_bool("DISABLE_NSE", False)
@@ -108,12 +132,16 @@ FEATURES = {
 }
 
 # The tape: option chains kept once a minute during market hours, so that a session can be replayed later
-# with its real quotes. TAPE_SYMBOLS are fetched for it even when nobody is looking; every other NSE chain
-# that somebody looks at is kept on the way. About 1.4 MB a day per expiry.
+# with its real quotes. TAPE_SYMBOLS are fetched for it even when nobody is looking; every other NSE or BSE chain
+# that somebody looks at is kept on the way. About 1.4 MB a day per expiry. In the evening the trades of the day in the
+# same names are saved as well, minute by minute, before the exchange drops the contracts that expired (0.3 MB a day).
 TAPE = env_bool("FEATURE_TAPE", True)
 TAPE_DB = Path(os.getenv("TAPE_DB", str(DB_PATH.with_name("tape.db"))))
-TAPE_SYMBOLS = [s.strip() for s in os.getenv("TAPE_SYMBOLS", "NIFTY,BANKNIFTY").split(",") if s.strip()]
-TAPE_DAYS = env_num("TAPE_DAYS", 45, 1, 3650)
+TAPE_SYMBOLS = [s.strip() for s in os.getenv("TAPE_SYMBOLS", "NIFTY,BANKNIFTY,SENSEX").split(",") if s.strip()]
+TAPE_DAYS = max(92, env_num("TAPE_DAYS", 180, 1, 3650))      # never less than three months
+
+# How many days back the Time Machine goes.
+REPLAY_DAYS = int(max(92, env_num("REPLAY_DAYS", 125, 1, 400)))
 
 # Chains fetched when the server starts, so the first visitor does not wait for them. Empty for none.
 WARM_SYMBOLS = [s.strip() for s in os.getenv("WARM_SYMBOLS", "NIFTY,BANKNIFTY,BTC").split(",") if s.strip()]

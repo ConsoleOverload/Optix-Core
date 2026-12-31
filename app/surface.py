@@ -1,5 +1,5 @@
 """Volatility by strike from the last real option prices: what an estimate starts from while an exchange is
-not answering, and always for SENSEX, whose live option prices nobody offers for free.
+not answering, and for SENSEX as long as no broker is set up on the server.
 
 An option's price goes out of date within seconds, because the underlying moves. The volatility in that price
 changes much more slowly. So the last real price of each option is turned into its volatility, and that is
@@ -12,6 +12,8 @@ volatilities left where they were, and 68-112% with a volatility guessed from th
 """
 import bisect
 import datetime as dt
+import math
+import statistics
 from typing import Dict, NamedTuple, Optional
 
 from . import bs, expiry, tape
@@ -43,10 +45,20 @@ class Anchor(NamedTuple):
         return out
 
 
-def _price(q: Optional[dict]) -> Optional[float]:
+def price_of(q: Optional[dict]) -> Optional[float]:
+    """What an option is worth going by its quote: the middle of bid and ask, else the last trade."""
     q = q or {}
     bid, ask = q.get("bid"), q.get("ask")
     return (bid + ask) / 2 if bid and ask and ask >= bid else q.get("ltp") or q.get("mark")
+
+
+def seen_spot(px: Dict[float, Dict[str, float]], S: float, T: float, r: float) -> float:
+    """What the underlying must stand at for calls and puts to be worth what they are (put-call parity). It differs a
+    little from the index: options follow the futures, which carry a premium and trade a quarter of an hour longer.
+    Volatilities worked out with it are the same for the call and the put of a strike."""
+    ks = sorted((k for k, x in px.items() if x.get("C") and x.get("P")), key=lambda k: abs(k - S))[:5]
+    v = statistics.median(k * math.exp(-r * T) + px[k]["C"] - px[k]["P"] for k in ks) if len(ks) > 1 else S
+    return v if abs(v / S - 1) < 0.02 else S
 
 
 def _iv(px: Optional[float], S: float, K: float, T: float, cp: str, r: float) -> Optional[float]:
@@ -93,20 +105,22 @@ def _clock(ms: int) -> str:
 
 def _candidates(inst: Instrument, code: str):
     """(when, where from, spot then, {strike: {'C': price, 'P': price}}), newest first."""
-    day = dt.date.fromisoformat(code)
-    if inst.nse:
-        seen = []
-        hit = CACHE.peek(("nse_chain", inst.nse, code))
-        if hit:
-            seen.append((hit[1]["as_of"] or int(hit[0] * 1000), hit[1]["spot"], hit[1]["rows"]))
-        snap = tape.latest(inst.sym, code)
-        if snap:
-            seen.append((snap.t, snap.spot, snap.rows))
-        for t, spot, rows in sorted(seen, key=lambda x: -x[0]):
-            yield t, f"NSE prices of {_clock(t)}", spot, {k: {s: px for s in "CP" if (px := _price(q.get(s)))} for k, q in rows.items()}
+    from . import brokers, history      # which import this module
+    day, seen = dt.date.fromisoformat(code), brokers.last_seen(inst, code)
+    hit = CACHE.peek(("nse_chain", inst.nse, code)) if inst.nse else None
+    if hit:
+        seen.append((hit[1]["as_of"] or int(hit[0] * 1000), hit[1]["spot"], hit[1]["rows"], "NSE"))
+    snap = tape.latest(inst.sym, code)
+    if snap:
+        seen.append((snap.t, snap.spot, snap.rows, snap.src))
+    traded = history.last_trades(inst, day)
+    if traded:
+        seen.append(traded)
+    for t, spot, rows, who in sorted(seen, key=lambda x: -x[0]):
+        yield t, f"{who} prices of {_clock(t)}", spot, {k: {s: px for s in "CP" if (px := price_of(q.get(s)))} for k, q in rows.items()}
     found = closes.book(inst)
     if found and day in found[1].exps:
-        t = expiry.nse_ts(found[0])
+        t = expiry.nse_close(found[0])
         yield t, f"{'NSE' if inst.nse else 'BSE'} closing prices of {found[0].day} {found[0]:%b}", found[1].spot, found[1].exps[day]
 
 

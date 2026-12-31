@@ -8,7 +8,7 @@ changed those lists hold only what the change adds: the history itself stays in 
 command ever has to read it. `load` is the exception and returns everything.
 
 The server is the authority on expiry: each option's expiry timestamp is derived here from its expiry
-code (15:30 IST for NSE/BSE, 08:00 UTC for crypto and gold), never taken from the browser's clock, and
+code (15:30 IST for NSE/BSE indices, 08:00 UTC for crypto and gold, see expiry.py), never taken from the browser's clock, and
 any option whose expiry has passed is settled at intrinsic value against the underlying's price at that
 timestamp (one price per contract, kept in settlement_prices), whenever the desk is opened and from a
 background loop, so positions settle correctly even if nobody had the app open.
@@ -101,10 +101,15 @@ def _level(x, name: str) -> Optional[float]:
     return v
 
 
+def _on_share(item: dict) -> bool:
+    inst = resolve(str(item.get("u") or "")[:32])
+    return bool(inst and inst.kind == "stock")
+
+
 def _contract_ts(item: dict, desk: str):
     """Authoritative expiry timestamp for a position/order, derived from its expiry code.
     A stored expTs is only used for legacy records whose code cannot be parsed."""
-    ts = expiry.code_to_ts(str(item.get("exp") or ""), desk)
+    ts = expiry.code_to_ts(str(item.get("exp") or ""), desk, _on_share(item))
     if ts is not None:
         return ts
     legacy = item.get("expTs")
@@ -116,15 +121,15 @@ def _contract_ts(item: dict, desk: str):
 def _expiry_fields(raw: dict, desk: str) -> dict:
     """exp / expLabel / expTs of an option. Records from old versions that only carry a timestamp
     get the expiry code of that date, so every stored option has an expiry the server can check."""
-    code = str(raw.get("exp") or "")
-    ts = expiry.code_to_ts(code, desk)
+    code, stock = str(raw.get("exp") or ""), _on_share(raw)
+    ts = expiry.code_to_ts(code, desk, stock)
     if ts is None:
         legacy = _contract_ts({"expTs": raw.get("expTs")}, desk)
         if legacy is not None:
             try:
                 tz = expiry.IST if desk == "IN" else expiry.UTC
                 code = dt.datetime.fromtimestamp(legacy / 1000, tz).date().isoformat()
-                ts = expiry.code_to_ts(code, desk)
+                ts = expiry.code_to_ts(code, desk, stock)
             except (ValueError, OverflowError, OSError):
                 ts = None
     if ts is None:

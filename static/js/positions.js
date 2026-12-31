@@ -37,7 +37,7 @@ export function positionsTable(list, dk, { full = false, sort = null, emptyHtml 
   if (!list.length) return emptyHtml;
   const rows = sortPositions(list, sort).map(p => {
     const long = p.q > 0, id = esc(p.id);
-    const lots = p.c === 'F' ? '' : `<span class="sub-line">${qty(Math.abs(p.q) / lotOf(p.u), dk)} lot${Math.abs(p.q) / lotOf(p.u) === 1 ? '' : 's'}</span>`;
+    const lots = p.c === 'F' ? '' : `<span class="sub-line">${qty(Math.abs(p.q) / lotOf(p.u, p.exp), dk)} lot${Math.abs(p.q) / lotOf(p.u, p.exp) === 1 ? '' : 's'}</span>`;
     return `<tr data-pid="${id}">
       <td class="l title"><div class="contract"><b>${esc(contract(p))}</b>${expPill(p)}</div></td>
       <td class="c" data-l="Side"><span class="tag-side ${long ? 'buy' : 'sell'}">${long ? 'BUY' : 'SELL'}</span></td>

@@ -2,7 +2,7 @@
 import { S, on, getPref, setPref, curDesk, emit } from './state.js';
 import { api, serverNow } from './api.js';
 import { deskMetrics, margin } from './pricing.js';
-import { pollActive, pollAux, warm, pollingPaused, feedStatus, loadHealth, POLL_ACTIVE_MS, POLL_AUX_MS } from './market.js';
+import { pollActive, pollAux, warm, pollingPaused, feedStatus, loadHealth, pace, POLL_AUX_MS } from './market.js';
 import { adopt, sync, showUnseenNotices } from './persist.js';
 import { setDesk } from './trade.js';
 import { initWatchlist, renderWatchlist } from './watchlist.js';
@@ -86,7 +86,7 @@ function updateFeedPill() {
 function renderFeedPop() {
   const st = feedStatus(S.und), ch = st.ch, dk = curDesk(), pop = $('#feedPop');
   const STATE_TEXT = {
-    live: 'Exchange data, refreshed by polling.',
+    live: 'Prices from the exchange, refreshed all the time.',
     closed: 'Exchange data from the last session. The market is closed, so these prices are not moving.',
     model: 'Black-Scholes prices anchored to a live spot price. These are estimates, not exchange quotes.',
     stale: 'The feed is not refreshing. Values shown are the last good data.',
@@ -105,10 +105,17 @@ function renderFeedPop() {
       <dt>Implied vol</dt><dd>${esc(ch.methods ? ch.methods.iv : '')}</dd>
       <dt>Greeks</dt><dd>${esc(ch.methods ? ch.methods.greeks : '')}</dd>
       <dt>Session</dt><dd>${esc(ch.session ? ch.session.label : '')}${ch.session && ch.session.next_ts ? ` · ${ch.session.state === 'open' ? 'closes' : 'opens'} ${esc(expiryLong(ch.session.next_ts, dk))}` : ''}</dd>
-      <dt>Refresh</dt><dd>${S.replay ? 'Follows the clock of the session' : `Polled every ${POLL_ACTIVE_MS / 1000} s (server cache up to 8 s). Not a tick-by-tick stream`}.</dd>
+      <dt>Refresh</dt><dd>${S.replay ? 'Follows the clock of the session' : `Every ${pace() / 1000} s`}.</dd>
     </dl>${st.err ? `<p class="pop-note neg">Last refresh failed: ${esc(st.err.msg)}</p>` : ''}` : ''}
     <div class="provider-list" aria-label="Data providers">${prov}</div>
-    <p class="pop-note">Public, no-key feeds: NSE, Yahoo Finance, Bybit, Deribit, Delta India and Binance. Providers that fail are paused briefly and retried.</p>`);
+    <p class="pop-note">${esc(sourceNote())} Providers that fail are paused briefly and retried.</p>`);
+}
+
+/** Who the prices come from in general: brokers set up on the server, or the public feeds. */
+function sourceNote() {
+  const x = (S.health && S.health.india) || {}, on = x.brokers || [], rest = 'Crypto and gold: Delta India, Bybit, Deribit, Binance and Yahoo Finance.';
+  if (on.length) return `Indian prices come from ${on.join(', then ')}${x.only ? ' and nowhere else' : ', else from the public feeds'}. ${rest}`;
+  return `Indian prices come from public feeds: NSE's website, Yahoo Finance, Upstox's open price history and the daily files of NSE and BSE.${x.sign_in ? ' Zerodha is set up on this server but not signed in today.' : ''} ${rest}`;
 }
 
 function updateWallet() {
@@ -373,7 +380,8 @@ async function boot() {
   pollActive();
   pollAux();
   document.addEventListener('keydown', shortcuts);
-  setInterval(() => { if (!pollingPaused()) pollActive(); }, POLL_ACTIVE_MS);
+  const next = () => setTimeout(() => { if (!pollingPaused()) pollActive(); next(); }, pace());
+  next();
   setInterval(() => { if (!pollingPaused()) pollAux(); }, POLL_AUX_MS);
   let beat = 0;
   setInterval(() => { if (!document.hidden || ++beat % 4 === 0) sync(); }, 4000);   // every 16 s in the background, for notifications

@@ -50,22 +50,36 @@ def smile_vol(atm: float, S: float, K: float, T: float, skew: float = 0.06, curv
 
 
 def implied_vol(price: float, S: float, K: float, T: float, cp: str, r: float = 0.0) -> Optional[float]:
-    """Bisection IV solve. Returns None when the price is outside no-arbitrage bounds."""
+    """The volatility at which an option is worth `price`. None when the price is outside no-arbitrage bounds.
+    Newton's method, kept inside a bracket that every step narrows, so it cannot run away where vega is tiny."""
     if price is None or price <= 0 or S <= 0 or K <= 0:
         return None
-    intrinsic = max(0.0, S - K * math.exp(-r * T)) if cp == "C" else max(0.0, K * math.exp(-r * T) - S)
-    if price <= intrinsic + 1e-9:
+    T = max(MIN_T, T)
+    sq, disc = math.sqrt(T), math.exp(-r * T)
+    call = price if cp == "C" else price + S - K * disc      # the call of the same strike has the same volatility
+    if price <= max(0.0, S - K * disc if cp == "C" else K * disc - S) + 1e-9:
         return None
+    x = math.log(S / K) + r * T
+
+    def off(v: float):
+        d1 = (x + 0.5 * v * v * T) / (v * sq)
+        return S * _cdf(d1) - K * disc * _cdf(d1 - v * sq) - call, S * _pdf(d1) * sq
     lo, hi = 1e-3, 5.0
-    if greeks(S, K, T, hi, cp, r)["price"] < price:
+    if off(hi)[0] < 0:
         return None
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        if greeks(S, K, T, mid, cp, r)["price"] < price:
-            lo = mid
+    v = min(hi, max(lo, math.sqrt(2 * abs(x) / T) if x else 0.2)) if abs(x) > 1e-12 else 0.2
+    for _ in range(100):
+        diff, vega = off(v)
+        if diff > 0:
+            hi = v
         else:
-            hi = mid
-    return 0.5 * (lo + hi)
+            lo = v
+        step = v - diff / vega if vega > 1e-12 else 0.0
+        new = step if lo < step < hi else 0.5 * (lo + hi)
+        if abs(new - v) < 1e-11 or hi - lo < 1e-11:
+            return new
+        v = new
+    return v
 
 
 def intrinsic(S: float, K: float, cp: str) -> float:

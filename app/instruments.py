@@ -45,7 +45,7 @@ INDICES = [
     Instrument("FINNIFTY", "Nifty Financial Services", "Indices", "IN", "INR", "index", 60, 50,
                "NIFTY_FIN_SERVICE.NS", "FINNIFTY", "Indices", "nse_monthly", "NSE:CNXFINANCE",
                aliases=["FIN NIFTY"]),
-    Instrument("SENSEX", "BSE Sensex", "Indices", "IN", "INR", "index", 20, 100, "^BSESN", None, "Indices",
+    Instrument("SENSEX", "BSE Sensex", "Indices", "IN", "INR", "index", 25, 100, "^BSESN", None, "Indices",
                "bse_sensex", "BSE:SENSEX", charts=[["BSE:BANKEX", "BSE Bankex"], ["BSE:SENSEXBEES", "Sensex ETF"]]),
 ]
 

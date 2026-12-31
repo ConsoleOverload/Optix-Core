@@ -588,7 +588,7 @@ async function submit(btn) {
 function reviewOrder(legs) {
   const dk = curDesk(), chk = orderCheck(legs), lmt = orderType === 'LMT';
   const rows = legs.map((l, i) => `<tr><td class="l"><span class="tag-side ${l.s > 0 ? 'buy' : 'sell'}">${l.s > 0 ? 'BUY' : 'SELL'}</span></td>
-    <td class="l">${esc(contract(l))} <span class="pill">${esc(shortDate(l.exp))}</span></td><td>${l.lots} × ${qty(lotOf(l.u), dk)}</td>
+    <td class="l">${esc(contract(l))} <span class="pill">${esc(shortDate(l.exp))}</span></td><td>${l.lots} × ${qty(lotOf(l.u, l.exp), dk)}</td>
     <td>${lmt ? px(l.limit, dk) : chk.fills[i] ? px(chk.fills[i].px, dk) : '—'}</td><td class="l faint basis">${lmt ? 'limit' : chk.fills[i] ? esc(chk.fills[i].basis) : ''}</td></tr>`).join('');
   const body = `<p>${lmt ? 'Each leg will rest as a separate limit order' : 'All legs fill now at the estimated prices below'} on the <b>${DESKS[dk].name}</b>. This is a paper order: no real order is sent.</p>
     <table class="tbl review"><thead><tr><th class="l">Side</th><th class="l">Contract</th><th>Lots × size</th><th>${lmt ? 'Limit' : 'Est. price'}</th><th class="l basis">Basis</th></tr></thead><tbody>${rows}</tbody></table>

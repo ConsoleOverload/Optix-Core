@@ -91,7 +91,7 @@ class Trading(unittest.TestCase):
         self.order(n, dk="IN")
         self.assertEqual(self.st("IN")["pos"][0]["q"], 65)
         self.now = CLOSED
-        self.refused("09:15 to 15:30 IST. The market opens Wed 23 Dec, 09:15", n, dk="IN")
+        self.refused("09:15 to 15:45 IST. The market opens Wed 23 Dec, 09:15", n, dk="IN")
         with self.assertRaisesRegex(portfolio.StateError, "09:15"):
             self.do(desk.exit_positions, {"desk": "IN", "ids": [1]})
         self.order({**n, "limit": 5}, dk="IN", type="LMT")               # waits for the open

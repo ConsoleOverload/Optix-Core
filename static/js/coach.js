@@ -5,14 +5,14 @@ import { S } from './state.js';
 import { bs, intr, RATE, YEAR_MS } from './pricing.js';
 import { barChart } from './charts.js';
 import { dialog } from './ui.js';
-import { $, esc, money, tone, contract, shortDate, duration, DESKS } from './util.js';
+import { $, esc, money, tone, contract, shortDate, duration, cutoff, DESKS } from './util.js';
 
 const PARTS = [['dir', 'Price movement'], ['time', 'Time passing'], ['vol', 'Volatility'], ['other', 'Bid-ask gap'], ['fee', 'Charges']];
 const PHRASE = { dir: 'the price move', time: 'time passing', vol: 'the change in implied volatility', other: 'the gap between buying and selling prices', fee: 'charges' };
 
-function expiryTs(code, dk) {
+function expiryTs(code, dk, u) {
   let m = /^(\d{4})-(\d{2})-(\d{2})(T12)?$/.exec(code || '');
-  if (m) return Date.UTC(+m[1], m[2] - 1, +m[3], dk === 'IN' ? 10 : m[4] ? 12 : 8);     // 15:30 IST; 12:00 UTC on Delta India, else 08:00 UTC
+  if (m) return Date.UTC(+m[1], m[2] - 1, +m[3], dk === 'IN' ? 10 : m[4] ? 12 : 8, dk === 'IN' && cutoff(code, dk, u).startsWith('15:45') ? 15 : 0);     // 15:30 or 15:45 IST; 12:00 UTC on Delta India, else 08:00 UTC
   m = /^(\d{2})(\d{2})(\d{2})$/.exec(code || '');
   return m ? Date.UTC(2000 + +m[3], m[2] - 1, +m[1], 12) : null;
 }
@@ -26,7 +26,7 @@ function expiryTs(code, dk) {
 export function attribute(j, dk) {
   const fee = j.fee || 0, gross = j.pl + fee;
   if (j.c === 'F') return { delta: gross, gamma: 0, dir: gross, time: 0, vol: 0, other: 0, fee: -fee, gross, net: j.pl };
-  const ts = expiryTs(j.exp, dk);
+  const ts = expiryTs(j.exp, dk, j.u);
   if (!(j.s0 > 0 && j.iv0 > 0 && j.s1 > 0 && ts && j.t0 > 0)) return null;
   const iv1 = j.iv1 > 0 ? j.iv1 : j.iv0;      // settled at expiry: volatility no longer matters
   const v = (s, t, iv) => {

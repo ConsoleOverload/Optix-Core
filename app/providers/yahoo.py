@@ -161,12 +161,12 @@ def closes_before(ticker: str, start_ms: int) -> List[float]:
     return [c for _, c in days if c is not None]
 
 
-def sessions(ticker: str) -> List[int]:
-    """Start (ms) of each session of the last 58 days, oldest first. Knows every exchange holiday."""
+def sessions(ticker: str, days: int = 58) -> List[int]:
+    """Start (ms) of each session of the last `days` days, oldest first. Knows every exchange holiday."""
     def fetch():
         now = int(time.time() * 1000)
-        return [t for t, _ in _bars(ticker, now - 58 * 86_400_000, now, "1d")]
-    return CACHE.get(("yahoo_sessions", ticker), 1800, fetch, stale_ttl=86_400)[0]
+        return [t for t, _ in _bars(ticker, now - days * 86_400_000, now, "1d")]
+    return CACHE.get(("yahoo_sessions", ticker, days), 1800, fetch, stale_ttl=86_400)[0]
 
 
 NSE_DAY = 22_500      # seconds from the NSE/BSE open (09:15) to the close (15:30)

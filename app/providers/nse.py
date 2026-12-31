@@ -235,6 +235,11 @@ def lot_sizes() -> Dict[str, float]:
         return {}
 
 
+def holidays() -> List[dt.date]:
+    """Days of this year on which NSE options do not trade, as NSE lists them."""
+    return [_parse_date(x["tradingDate"]) for x in _api("holiday-master", {"type": "trading"}).get("FO") or [] if x.get("tradingDate")]
+
+
 def index_price(symbol: str, ttl: float) -> dict:
     """{'price', 'time', 'fetched', 'stale'} of an index, from NSE's list of all indices."""
     def fetch():

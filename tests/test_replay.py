@@ -40,9 +40,10 @@ class Practice(unittest.TestCase):
     def setUp(self):
         db.init()
         self.uid = auth.create_guest()["id"]
-        for k in [k for k in CACHE._slots if k[0] == "replay"]:
+        for k in [k for k in CACHE._slots if k[0] in ("replay", "sessions", "settle", "close_before")]:
             del CACHE._slots[k]
-        for p in (mock.patch.object(yahoo, "minutes", minutes), mock.patch.object(yahoo, "closes_before", lambda *_: [24990.0] * 40),
+        self.addCleanup(tape._pool.close)
+        for p in (mock.patch.object(config, "TAPE_DB", Path(tempfile.mkdtemp()) / "tape.db"), mock.patch.object(yahoo, "minutes", minutes), mock.patch.object(yahoo, "closes_before", lambda *_: [24990.0] * 40),
                   mock.patch.object(yahoo, "sessions", lambda *_: [at(9, 15, D1), at(9, 15, D2)]), mock.patch.object(nse, "lot_sizes", dict),
                   mock.patch.object(tape, "days", lambda *_a: []), mock.patch.object(expiry, "now_ms", lambda: NOW)):
             p.start()
@@ -140,7 +141,7 @@ class Practice(unittest.TestCase):
         (held,) = f["scores"][0]["held"]                                   # two legs closed together are one trade
         self.assertAlmostEqual(held["held"], f["scores"][1]["result"], places=1)
         self.assertAlmostEqual(held["pl"], f["scores"][0]["result"], places=1)
-        self.assertEqual(f["path"][-1][0], at(15, 30))
+        self.assertEqual(f["path"][-1][0], at(15, 45))
 
     def test_a_stop_after_a_gap_fills_at_the_opening_price(self):
         self.start(D1, "15:00")
@@ -167,9 +168,9 @@ class Practice(unittest.TestCase):
             self.assertEqual(self.do("rewind", t=at(9, 20))["replay"]["now"], at(9, 20))
 
     def test_no_trading_after_the_close(self):
-        self.start(when="15:29")
+        self.start(when="15:44")
         self.do("advance", by=5)
-        with self.assertRaisesRegex(portfolio.StateError, "09:15 to 15:30"):
+        with self.assertRaisesRegex(portfolio.StateError, "09:15 to 15:45"):
             self.order({"K": 24700, "exp": "2026-12-29"})
 
     def test_the_real_desk_is_never_touched(self):
@@ -240,7 +241,7 @@ class Tape(unittest.TestCase):
     rows = {float(k): {"C": {"ltp": 10.5, "bid": 10.0, "ask": 11.0, "iv": 12.0, "oi": 5}, "P": {"ltp": 9.0, "iv": 12.5}} for k in range(24000, 26001, 50)}
 
     def offer(self, t, sym="NIFTY", spot=25010.0):
-        tape.offer(BY_SYM[sym], "2026-12-29", t, spot, self.rows, 65, {"pcr": 1.2})
+        tape.offer(BY_SYM[sym], "2026-12-29", t, spot, self.rows, 65, {"pcr": 1.2}, "NSE via Upstox")
 
     def count(self):
         with tape._tx() as c:
@@ -249,7 +250,7 @@ class Tape(unittest.TestCase):
     def test_one_snapshot_a_minute_in_market_hours_only(self):
         for t in (at(9, 0), at(16, 0), at(11, 0, dt.date(2026, 12, 25)), None):
             self.offer(t)
-        for t in (at(11, 0), at(11, 0) + 5000, at(11, 1), at(15, 30)):
+        for t in (at(11, 0), at(11, 0) + 5000, at(11, 1), at(15, 45), at(15, 46)):
             self.offer(t)
         self.offer(at(11, 0), "BTC")                                       # trades day and night: only when asked for
         self.assertEqual(self.count(), 3)

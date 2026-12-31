@@ -129,7 +129,7 @@ class RequestGuard(Base):
     def test_malformed_expiry_does_not_crash_the_chain(self):
         exps = expiry.build_expiries([dt.date(2030, 1, 1)], "IN")
         for code in ("999999", "000000", "2026-99-99", "²²²²²²"):
-            self.assertEqual(market._pick_expiry(exps, code, "IN")[0]["code"], "2030-01-01")
+            self.assertEqual(market._pick_expiry(exps, code, BY_SYM["NIFTY"])[0]["code"], "2030-01-01")
 
 
 class Accounts(Base):
@@ -491,23 +491,26 @@ class Providers(Base):
 
     GROWW = {"underlying_ltp": 80000.0, "strikes": {str(k): {
         "CE": {"ltp": 300.0, "open_interest": 10, "volume": 5, "greeks": {"iv": 12.5}},
-        "PE": {"ltp": 290.0, "open_interest": 11, "volume": 6, "greeks": {"iv": 0.13}}} for k in (79900, 80000, 80100)}}
+        "PE": {"ltp": 290.0, "open_interest": 11, "volume": 6, "greeks": {"iv": 13.0}}} for k in (79900, 80000, 80100)}}
 
     def test_groww_is_off_without_credentials(self):
         with mock.patch.object(config, "GROWW_ACCESS_TOKEN", ""), mock.patch.object(config, "GROWW_API_KEY", ""):
             self.assertFalse(groww.enabled())
-            self.assertRaises(net.UpstreamError, groww.chain, "SENSEX", "BSE", dt.date(2030, 1, 1), 1)
+            self.assertRaises(net.UpstreamError, groww.chain, BY_SYM["SENSEX"], dt.date(2030, 1, 1), 1)
 
     def test_groww_gives_sensex_a_live_chain(self):
-        api = mock.Mock(EXCHANGE_BSE="BSE")
-        api.get_option_chain.return_value = self.GROWW
-        with mock.patch.object(config, "GROWW_ACCESS_TOKEN", "tok"), mock.patch.object(groww, "_api", return_value=api), \
-             mock.patch.object(yahoo, "quote_price", side_effect=RuntimeError("down")):
+        asked = []
+
+        def answer(path, params, *_a):
+            asked.append(path)
+            return {"expiries": ["2030-01-03"]} if "expiries" in path else {} if "ltp" in path else self.GROWW
+        with mock.patch.object(config, "GROWW_ACCESS_TOKEN", "tok"), mock.patch.object(groww, "_get", answer), \
+             mock.patch.object(yahoo, "quote_price", side_effect=RuntimeError("down")), mock.patch.object(yahoo, "prev_close", return_value=79000.0):
             ch = market.get_chain(BY_SYM["SENSEX"])
-        self.assertEqual((ch["live"], ch["venue"], ch["spot"], len(ch["rows"])), (True, "Groww", 80000.0, 3))
+        self.assertEqual((ch["live"], ch["venue"], ch["spot"], len(ch["rows"]), ch["prev_close"]), (True, "BSE via Groww", 80000.0, 3, 79000.0))
         atm = next(r for r in ch["rows"] if r["k"] == 80000)
         self.assertEqual((atm["C"]["iv"], atm["P"]["iv"], atm["C"]["bid"], atm["C"]["src"]["mark"]), (12.5, 13.0, None, "last"))
-        self.assertEqual(api.get_option_chain.call_args.kwargs["exchange"], "BSE")
+        self.assertIn("option-chain/exchange/BSE/underlying/SENSEX", asked)
 
 
 class OpenInterest(Base):

@@ -88,7 +88,8 @@ export const localDate = ts => dfmt(ts, DATE);
 /** A contract of Delta India also carries its hour, 2026-12-25T12: it closes at 12:00 UTC, the others at 08:00. */
 export const isoCode = code => /^\d{6}$/.test(code) ? `20${code.slice(4)}-${code.slice(2, 4)}-${code.slice(0, 2)}` : String(code ?? '').replace(/T12$/, '');
 const codeDate = code => new Date(isoCode(code) + 'T00:00:00Z');
-export const cutoff = (code, desk) => desk === 'IN' ? '15:30 IST' : /T12$|^\d{6}$/.test(code) ? '17:30 IST (12:00 UTC)' : '13:30 IST (08:00 UTC)';
+/** When contracts of an expiry stop trading. NSE and BSE: options on shares at 15:45 since 7 December 2026. */
+export const cutoff = (code, desk, u) => desk === 'IN' ? `15:${!u || /^(NIFTY|BANKNIFTY|FINNIFTY|SENSEX)$/.test(u) || code < '2026-12-07' ? 30 : 45} IST` : /T12$|^\d{6}$/.test(code) ? '17:30 IST (12:00 UTC)' : '13:30 IST (08:00 UTC)';
 export const shortDate = (code, withYearIfNot) => {
   const d = codeDate(code);
   if (Number.isNaN(d.getTime())) return String(code ?? '');

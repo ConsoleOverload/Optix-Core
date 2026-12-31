@@ -6,7 +6,7 @@ import { dialog, toast } from './ui.js';
 import { esc, px, contract, money, tone } from './util.js';
 
 export async function managePosition(dk, p) {
-  const lots = Math.round(Math.abs(p.q) / lotOf(p.u)), info = priceInfo(p.u, p.K, p.c, p.exp, p.expTs), group = p.g ? S.pf[dk].pos.filter(x => x.g === p.g) : [p];
+  const lots = Math.round(Math.abs(p.q) / lotOf(p.u, p.exp)), info = priceInfo(p.u, p.K, p.c, p.exp, p.expTs), group = p.g ? S.pf[dk].pos.filter(x => x.g === p.g) : [p];
   const pl = group.reduce((a, x) => { const i = priceInfo(x.u, x.K, x.c, x.exp, x.expTs); return a + (i ? (i.v - x.e) * x.q - (x.fee || 0) : 0); }, 0);
   let exit = null;
   const ok = await dialog({

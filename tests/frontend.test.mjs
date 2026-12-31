@@ -323,3 +323,47 @@ test('the ticket knows that calendars get no relief on expiry day', () => {
   assert.equal(margin([{ ...p, q: -65, expTs: ts + 864e5 }, { ...p, q: 65, expTs: ts + 7 * 864e5 }]), 0);
   assert.equal(margin([{ ...p, q: -65, expTs: ts }, { ...p, q: 65, expTs: ts + 7 * 864e5 }]), 0.15 * 65 * 25000);
 });
+
+test('strikes bought, sold, held or on order are marked', async () => {
+  const { marks, markWords } = await import('../static/js/chain.js');
+  const before = [S.und, S.pf, S.basket, S.inst];
+  S.inst = { NIFTY: { sym: 'NIFTY', desk: 'IN', lot: 65 } };
+  S.und = 'NIFTY';
+  const x = (K, c, q, exp = '2026-12-29', u = 'NIFTY') => ({ u, K, c, exp, q });
+  S.pf = { GL: desk(), IN: desk({ pos: [x(25000, 'C', 65), x(25000, 'C', 65), x(25200, 'C', -130), x(25000, 'C', 65, '2027-01-05'), x(25000, 'C', 1, '2026-12-29', 'TCS')], pendingOrders: [x(25000, 'P', 65)] }) };
+  S.basket = [{ u: 'NIFTY', K: 25200, c: 'C', exp: '2026-12-29', s: 1, lots: 3 }, { u: 'NIFTY', K: 25400, c: 'P', exp: '2026-12-29', s: -1, lots: 1 }];
+  const m = marks('NIFTY', '2026-12-29', 65);
+  assert.deepEqual([...m.keys()].sort(), ['25000|C', '25000|P', '25200|C', '25400|P']);
+  assert.deepEqual(m.get('25000|C'), { leg: 0, held: 2, order: 0 });
+  assert.deepEqual(m.get('25200|C'), { leg: 3, held: -2, order: 0 });
+  assert.equal(markWords(m.get('25200|C')), 'Buying 3 lots. You are short 2 lots');
+  assert.equal(markWords(m.get('25400|P')), 'Selling 1 lot');
+  assert.equal(markWords(m.get('25000|P')), 'Order to buy 1 lot');
+  [S.und, S.pf, S.basket, S.inst] = before;
+});
+
+test('the Time Machine says where its prices come from', async () => {
+  const { sourceText } = await import('../static/js/replay.js');
+  const t = sourceText({ desk: 'IN', sym: 'SENSEX', who: 'Upstox', days: [{ how: 'trades' }, { how: 'daily' }] });
+  assert.match(t, /Real trades.*really traded at.*Upstox/s);
+  assert.match(t, /BSE's official file/);
+  assert.doesNotMatch(t, /India VIX|bid and ask/);
+  assert.match(sourceText({ desk: 'GL', sym: 'BTC', who: 'Upstox', days: [{ how: 'model' }] }), /volatility index/);
+});
+
+test('the server sets the pace, except in the Time Machine', async () => {
+  const { pace } = await import('../static/js/market.js');
+  const before = [S.und, S.active, S.chains, S.replay];
+  S.und = 'NIFTY'; S.active = { NIFTY: 'X' }; S.chains = { 'NIFTY|X': { rows: [], every: 1500 } };
+  assert.equal(pace(), 1500);
+  S.chains['NIFTY|X'].every = null;
+  assert.equal(pace(), 4000);
+  S.chains['NIFTY|X'].every = 1500; S.replay = {};
+  assert.equal(pace(), 4000);
+  [S.und, S.active, S.chains, S.replay] = before;
+});
+
+test('options on shares stop a quarter of an hour later since December 2026', async () => {
+  const { cutoff } = await import('../static/js/util.js');
+  assert.deepEqual([cutoff('2026-12-29', 'IN', 'NIFTY'), cutoff('2026-12-29', 'IN', 'TCS'), cutoff('2026-11-23', 'IN', 'TCS')], ['15:30 IST', '15:45 IST', '15:30 IST']);
+});

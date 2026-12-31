@@ -9,7 +9,8 @@ Market data (public, no login needed)
   GET  /api/chain?sym=&expiry=     spot, expiries and a full option chain with Greeks
   GET  /api/quote?sym=             spot (and perp mark where available)
   GET  /api/gamma?sym=&expiry=     dealer gamma by strike, walls, flip level, skew;  /api/term?sym= volatility by expiry
-  GET  /api/health                 upstream provider status
+  GET  /api/health                 upstream provider status, and who gives the Indian prices
+  GET  /connect/zerodha            the daily sign-in at Zerodha, for whoever sits at the server's own computer
 Account (login required)
   POST /api/auth/signup|login|guest|reset|logout|upgrade,  GET /api/auth/me
   GET  /api/account                profile, signed-in devices, recent activity
@@ -28,6 +29,8 @@ Whatever can wait for an exchange runs in one of two thread pools, one for marke
 commands, so a hanging exchange cannot hold up anything else.
 """
 import asyncio
+import datetime as dt
+import html
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -40,10 +43,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app import assets, auth, config, costs, db, desk, engine, expiry, ledger, market, portfolio, replay, shared, tape
+from app import assets, auth, brokers, config, costs, db, desk, engine, expiry, history, ledger, market, portfolio, replay, shared, tape
 from app.instruments import ALL, resolve
-from app.net import BREAKERS
-from app.providers import closes, groww, nse
+from app.net import BREAKERS, safe_error
+from app.providers import closes, nse, zerodha
 from app.security import Guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -95,6 +98,8 @@ async def lifespan(_app: FastAPI):
              asyncio.create_task(_every(300, "equity", desk.record_all)),
              asyncio.create_task(_every(60, "tape", tape.record_once)),
              asyncio.create_task(_every(21_600, "tape clean-up", tape.purge)),
+             asyncio.create_task(_every(1800, "trades saved", history.keep_trades)),
+             asyncio.create_task(_every(43_200, "holidays", market.learn_holidays)),
              asyncio.create_task(_every(3600, "session clean-up", db.purge_sessions)),
              asyncio.create_task(_every(3600, "demo clean-up", auth.purge_guests))]
     try:
@@ -257,8 +262,34 @@ async def quote(sym: str = Query(..., max_length=32)):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "providers": [b.status() for b in BREAKERS.values()
-                                     if b.name != "groww" or groww.enabled()]}
+    on = {b.lower() for b in brokers.names()}
+    hidden = {x for x in ("groww", "groww-history", "zerodha", "upstox") if x.split("-")[0] not in on}
+    return {"ok": True, "providers": [b.status() for b in BREAKERS.values() if b.name not in hidden],
+            "india": {"brokers": brokers.names(), "only": config.BROKER_ONLY, "sign_in": zerodha.can_sign_in() and not zerodha.enabled()}}
+
+
+# ------------------------------------------------------------------ Zerodha's daily sign-in
+def _note(title: str, text: str, status: int = 200) -> HTMLResponse:
+    return HTMLResponse(f'<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{html.escape(title)}</title>'
+                        f'<link rel="stylesheet" href="/static/app.css"><main class="note-page"><h1>{html.escape(title)}</h1><p>{html.escape(text)}</p><p><a href="/">Open Paper Desk</a></p></main>',
+                        status, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/connect/zerodha", include_in_schema=False)
+def connect_zerodha(request: Request, request_token: str = Query("", max_length=200), state: str = Query("", max_length=100)):
+    """Zerodha ends every sign-in at 06:00. This page sends the owner to Zerodha's own sign-in page and takes back the
+    one-time token. Only from the computer the server runs on: whoever signs in decides whose prices are used."""
+    if _ip(request) not in ("127.0.0.1", "::1"):
+        return _note("Not from here", "Open this page on the computer Paper Desk runs on.", 403)
+    if not zerodha.can_sign_in():
+        return _note("Zerodha is not set up", "Put KITE_API_KEY and KITE_API_SECRET into the .env file first. The README explains how.", 404)
+    if not request_token:
+        return RedirectResponse(zerodha.login_url(), status_code=303)
+    try:
+        until = zerodha.finish_login(request_token, state)
+    except Exception as e:  # noqa: BLE001 - said on the page
+        return _note("That did not work", safe_error(e), 400)
+    return _note("Zerodha is connected", f"Prices now come from your Zerodha account, until {dt.datetime.fromtimestamp(until, expiry.IST):%H:%M on %d %B}. You can close this tab.")
 
 
 # ------------------------------------------------------------------ auth

@@ -5,8 +5,10 @@ kept here: the browser asks to move it forward and is given the desk, the chain 
 stood at that minute, never anything later. Each minute goes through the order engine, so stops, targets,
 limit orders and alerts trigger when they would have, however fast the clock runs.
 
-Where the prices come from:
+Where the prices come from, best first:
   recorded  the tape (tape.py): what the exchange really showed, bid and ask included
+  market    NSE and BSE, four months back (history.py): the real price of the underlying minute by minute, with what
+            each option really traded at, or prices between its real opening and closing price of that day
   model     the real price of the underlying, minute by minute, with Black-Scholes option prices at the
             volatility index of that minute. Bid, ask, volume and open interest stay empty: they are unknown
 
@@ -16,53 +18,59 @@ A session is one JSON document per user (table `replays`), changed by one reques
 import copy
 import datetime as dt
 import json
+import logging
 import threading
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from . import bs, costs, db, desk, engine, expiry, market, portfolio, tape
+from . import bs, config, costs, db, desk, engine, expiry, history, market, portfolio, tape
 from .instruments import Instrument, resolve
-from .net import CACHE, safe_error
-from .providers import crypto, yahoo
+from .net import CACHE, UpstreamError, safe_error
+from .providers import closes, crypto, yahoo
 from .security import RateLimiter
 
+log = logging.getLogger("paperdesk.replay")
 MINUTE, DAY = 60_000, 86_400_000
 MAX_TRIES, MAX_SAVES, KEEP_SESSIONS = 8, 80, 12
 OLD_QUOTE = 5 * MINUTE      # a recorded quote older than this (the server was off) is shown but not traded on
-STARTS = RateLimiter(40, 600)      # per user: each new day costs a few requests to Yahoo or Bybit
+STARTS = RateLimiter(40, 600)      # per user: each new day costs requests to Upstox, NSE, Yahoo or Bybit
 _locks = [threading.Lock() for _ in range(32)]
 
 
 # ------------------------------------------------------------------ one past session
 def bounds(inst: Instrument, day: dt.date) -> Tuple[int, int]:
-    """Start and end of a session, ms: NSE and BSE hours, or a UTC day."""
+    """Start and end of a session, ms: the hours of NSE and BSE options that day, or a UTC day."""
     if inst.desk == "IN":
-        return expiry.ts_ms(day, expiry.NSE_OPEN, expiry.IST), expiry.nse_ts(day)
+        return expiry.nse_open(day), expiry.nse_close(day)
     start = expiry.ts_ms(day, dt.time(0), expiry.UTC)
     return start, start + DAY
 
 
 def available(inst: Instrument) -> List[dict]:
-    """Sessions that can be replayed, newest first: [{day, src, expiry}]."""
+    """Sessions that can be replayed, newest first: [{day, src, how, expiry}]. src: which kind of prices, as above.
+    how: what the options nearest to expiry are priced from: recorded quotes, real trades, the exchange's daily file or
+    a model."""
     now, out = expiry.now_ms(), {}
     if inst.desk == "IN":
-        try:      # Yahoo knows on which days the exchange was open
-            days = [dt.datetime.fromtimestamp(t / 1000, expiry.IST).date() for t in yahoo.sessions(inst.yahoo)]
+        try:
+            days = history.sessions(inst)
         except Exception:  # noqa: BLE001 - then only what was recorded
             days = []
+        kind = "market" if config.DAILY_CLOSES else "model"
     else:
-        today = dt.datetime.now(expiry.UTC).date()
-        days = [today - dt.timedelta(days=i) for i in range(1, 61)]
+        today, kind = dt.datetime.now(expiry.UTC).date(), "model"
+        days = [today - dt.timedelta(days=i) for i in range(1, config.REPLAY_DAYS + 1)]
+    days = [d for d in days if bounds(inst, d)[1] + 20 * MINUTE < now]
+    known = history.how(inst, days) if kind == "market" else {}
     for d in days:
-        if bounds(inst, d)[1] + 20 * MINUTE < now:
-            out[d] = "model"
+        out[d] = (kind, known.get(d, "model"))
     for code in tape.days(inst.sym):
         d = dt.date.fromisoformat(code)
         if bounds(inst, d)[1] + MINUTE < now:
-            out[d] = "recorded"
-    return [{"day": d.isoformat(), "src": out[d], "expiry": d in expiry.calendar_dates(inst.calendar, d)} for d in sorted(out, reverse=True)[:60]]
+            out[d] = ("recorded", "recorded")
+    return [{"day": d.isoformat(), "src": out[d][0], "how": out[d][1], "expiry": d in expiry.calendar_dates(inst.calendar, d)} for d in sorted(out, reverse=True)]
 
 
 def _last_before(points: List[Tuple[int, float]], t: int) -> Optional[float]:
@@ -81,19 +89,42 @@ class Day:
         self.vol: List[Tuple[int, float]] = []       # (time, at-the-money volatility)
         self.prior: List[Tuple[int, float]] = []     # what the day's change is measured from
         self.lot = market._lot(inst)
-        (self._recorded if src == "recorded" else self._modelled)()
+        self.options: Optional[history.Options] = None
+        self.oi: Dict[dt.date, Optional[dict]] = {}
+        if src == "market":
+            try:
+                self._real()
+            except Exception as e:  # noqa: BLE001 - an exchange that is away must not stop the practice
+                log.info("no real option prices of %s for %s: %s", day, inst.sym, safe_error(e))
+                self.src = "model"
+        if self.src != "market":
+            (self._recorded if src == "recorded" else self._modelled)()
         if len(self.path) < 10:
             raise market.NoData(f"There are no prices for {inst.sym} on that day.")
         self.first = self.path[0][0]
         self.step = inst.step or bs.nice_step(self.path[0][1], 0.02 if inst.kind == "crypto" else 0.0075)
 
     def _dates(self, dates: Iterable[dt.date]) -> List[dict]:
-        return expiry.build_expiries(dates, self.inst.desk, now=self.start, limit=10, std_weekday=market._std_weekday(self.inst))
+        return expiry.build_expiries(dates, self.inst.desk, now=self.start, limit=10, std_weekday=market._std_weekday(self.inst), stock=self.inst.kind == "stock")
+
+    def _real(self) -> None:
+        inst = self.inst
+        self.path, who = history.underlying(inst, self.day)
+        self.options = history.Options(inst, self.day, self.path)
+        self.lot, self.exps, self.notes = self.options.lot, self._dates(self.options.dates()), []
+        close = history.close_before(inst, self.day)
+        self.prior = [(0, close)] if close else []
+        self.about = f"Real prices of {inst.sym} minute by minute ({who}), and of its options ({self._options_from(self.options.dates()[0])})"
+
+    def _options_from(self, exp: dt.date) -> str:
+        """Where the option prices of an expiry come from, in a few words."""
+        file = f"{'NSE' if self.inst.nse else 'BSE'}'s file of the day"
+        return f"trades, {self.options.who(exp)}" if self.options.how(exp) == "trades" else f"opening and closing prices, {file}"
 
     def _recorded(self) -> None:
-        self.path, codes = tape.path(self.inst.sym, self.day.isoformat())
-        self.exps = self._dates(map(dt.date.fromisoformat, codes))
-        self.about = f"Quotes recorded from {'NSE' if self.inst.desk == 'IN' else 'the exchange'} on the day"
+        self.path, codes, who = tape.path(self.inst.sym, self.day.isoformat())
+        self.exps = self._dates(map(expiry.code_date, codes))
+        self.about = f"Quotes this server recorded on the day ({who})"
         self.notes: List[str] = []
         try:
             self.prior = [(0, yahoo.closes_before(self.inst.yahoo, self.start)[-1])]
@@ -106,10 +137,10 @@ class Day:
         self.notes = [f"Option prices here are estimates: Black-Scholes on the real price of {inst.sym}, minute by minute. Real quotes for past days exist only where this server recorded them."]
         with ThreadPoolExecutor(3) as ex:
             if inst.desk == "IN":
-                path = ex.submit(yahoo.minutes, inst.yahoo, self.start, self.end)
+                path = ex.submit(history.underlying, inst, self.day)
                 before = ex.submit(yahoo.closes_before, inst.yahoo, self.start)
                 index = ex.submit(self._vix) if inst.kind == "index" else None
-                self.path, closes = path.result(), [] if before.exception() else before.result()
+                self.path, closes = path.result()[0], [] if before.exception() else before.result()
                 self.prior = [(0, closes[-1])] if closes else []
                 if index:
                     self.vol, self.vol_src = index.result(), "India VIX"
@@ -132,33 +163,61 @@ class Day:
 
     def _vix(self) -> List[Tuple[int, float]]:
         k = market.VIX_MULT.get(self.inst.sym, 1.0) / 100
-        try:
-            points = yahoo.minutes("^INDIAVIX", self.start, self.end)
-        except Exception:  # noqa: BLE001 - the close before the session is the next best thing known at the time
-            points = []
+        points = []
+        for ask in (lambda: yahoo.minutes("^INDIAVIX", self.start, self.end), lambda: history.vix(self.day)):
+            try:
+                points = ask()
+            except Exception:  # noqa: BLE001 - the close before the session is the next best thing known at the time
+                continue
+            if points:
+                break
         before = yahoo.closes_before("^INDIAVIX", self.start)[-1:]
         return [(0, v * k) for v in before] + [(t, v * k) for t, v in points]
 
     def spot(self, t: int) -> Optional[float]:
         return _last_before(self.path, t)
 
+    def settle(self, ts: int) -> Tuple[Optional[float], str]:
+        """What a contract that expires at ts is settled at, and what that is."""
+        if self.inst.desk == "IN":
+            v = CACHE.get(("settle", self.inst.sym, self.day), 21_600, lambda: _settle(self.inst, self.day), stale_ttl=43_200)[0]
+            if v:
+                return v
+        return self.spot(ts), "last price before the cutoff"
+
     def chain(self, code: Optional[str], t: int, n_side: int = 20, extra: Iterable[float] = ()) -> dict:
         """The option chain as it stood at time t, in the shape of market.get_chain."""
         inst, exps = self.inst, [e for e in self.exps if e["ts"] > t]
         if not exps:
             raise market.NoData("Every expiry of this session has passed.")
-        chosen, rolled, notice = market._pick_expiry(exps, code, inst.desk, now=t)
+        chosen, rolled, notice = market._pick_expiry(exps, code, inst, now=t)
         res = {"exps": exps, "chosen": chosen, "rolled": rolled, "notes": [notice, *self.notes]}
         lot = self.lot
         if self.src == "recorded":
             snap = tape.at(inst.sym, chosen["code"], self.day.isoformat(), t)
             if not snap:
                 raise market.NoData(f"Nothing was recorded for the {chosen['label']} expiry by this time.")
-            venue, lot = "NSE" if inst.desk == "IN" else "Exchange", snap.lot
+            venue, lot = snap.src, snap.lot
             body = market._assemble(inst, snap.spot, exps, chosen, snap.rows, None, self.step, n_side, extra=extra, now=t)
             body["oi"] = snap.oi
             res.update(S=snap.spot, body=body, venue=venue, iv_anchor=None, live=True, stale=t - snap.t > OLD_QUOTE, data_time=snap.t,
                        source=f"{venue} option chain, recorded on the day", spot={"source": f"{venue} option chain, recorded on the day", "time": snap.t})
+        elif self.src == "market":
+            exp, S, o = expiry.code_date(chosen["code"]), self.spot(t), self.options
+            try:
+                rows, seen = o.quotes(exp, t, n_side, extra)
+            except UpstreamError as e:
+                raise market.NoData(f"This is not possible right now: {e}. Try again in a moment.") from None
+            if not rows:
+                raise market.NoData(f"The {chosen['label']} expiry was not listed on that day.")
+            body, x, trades = market._assemble(inst, S, exps, chosen, rows, None, self.step, n_side, fwd=seen, extra=extra, now=t), "NSE" if inst.nse else "BSE", o.how(exp) == "trades"
+            if exp not in self.oi:
+                self.oi[exp] = market.oi_summary(o.oi(exp))
+            body["oi"] = self.oi[exp]
+            source = f"{x} trades of the day ({o.who(exp)})" if trades else f"{x} opening and closing prices of the day"
+            res["notes"].append(None if trades else f"The opening and closing prices of these options are real, from {x}'s file of the day. The minutes between are estimated along the real path of {inst.sym}." +
+                                (" The real minutes would be here if the free Plus plan were switched on in the server's Upstox account." if o.plus else ""))
+            res.update(S=S, body=body, venue=x, iv_anchor=f"{x}'s prices of the day", live=True, stale=False, data_time=t, source=source, spot={"source": self.about.split(", and")[0], "time": t})
         else:
             S = self.spot(t)
             body = market._assemble(inst, S, exps, chosen, {}, _last_before(self.vol, t), self.step, n_side, extra=extra, now=t)
@@ -188,6 +247,15 @@ class Day:
                 if trade and not ch["stale"]:
                     px.chains[self.inst.sym, code] = ch
         return px
+
+
+def _settle(inst: Instrument, day: dt.date) -> Optional[Tuple[float, str]]:
+    try:
+        official = closes.settled(inst, day)
+        v = official or (history.average(inst, day) if history.averages(day) else None)
+        return (v, "the exchange's settlement value" if official else "average of the last half hour") if v else None
+    except Exception:  # noqa: BLE001 - the last price is close to it
+        return None
 
 
 def load_day(sym: str, day: str, src: str) -> Day:
@@ -303,7 +371,7 @@ class Book:
             trading = t < day.end or self.desk == "GL"      # nothing trades at the closing bell itself
             events = engine.act(self.desk, st, px) if busy and trading else []
             if portfolio.next_expiry(self.desk, st) <= t:
-                events += portfolio.settle(self.desk, st, now=t, price=lambda _inst, ts: (day.spot(ts), "last price before the cutoff"))[1]
+                events += portfolio.settle(self.desk, st, now=t, price=lambda _inst, ts: day.settle(ts))[1]
             point = desk.equity_point(st, px)
             if point and t > st["et"]:
                 st["equity"].append(point)
@@ -323,9 +391,10 @@ class Book:
         nxt = self._following()
         if not nxt:
             raise desk.Refused("There is no later session yet.")
-        if nxt not in self.s["days"]:
-            load_day(self.s["sym"], *nxt)
-            self.s["days"].append(nxt)
+        if nxt[0] not in [d for d, _ in self.s["days"]]:
+            self.s["days"].append([nxt[0], load_day(self.s["sym"], *nxt).src])      # which kind of prices there really are
+        else:
+            nxt = next(x for x in self.s["days"] if x[0] == nxt[0])
         a, a["d"] = self.a, self.s["days"].index(nxt)
         day = self.day()
         a["now"] = day.first - MINUTE      # older sessions have coarser bars: the first price can come minutes after the open
@@ -429,12 +498,12 @@ class Book:
         if not spec or j.get("settled") or j["c"] == "F":
             return None
         day, on, q, u = load_day(self.s["sym"], *spec), self.a["st"].get("costs", True), j["q"], j["u"]
-        ts = expiry.code_to_ts(j["exp"], self.desk)
+        ts = market.expiry_ts(resolve(u), j["exp"])
         if j["t1"] >= day.end or not ts:
             return None
         paid = costs.order_fee(self.desk, u, j["c"], q, j["e"], j.get("s0")) if on else 0.0
         if ts <= day.end:
-            S = day.spot(ts)
+            S = day.settle(ts)[0]
             x = bs.intrinsic(S, j["K"], j["c"])
             return (x - j["e"]) * q - paid - (costs.expiry_fee(self.desk, u, q, x, S, j["exp"]) if on else 0.0)
         quote = day.prices(day.end, [{**j, "expTs": ts}]).quote(j)
@@ -492,7 +561,7 @@ def start(user_id: int, body: dict) -> str:
     own = portfolio.current(user_id, inst.desk)
     st = {k: v for k, v in portfolio.fresh_state(inst.desk).items() if k not in ("journal", "equity")}
     st.update(cash=own["start"], start=own["start"], costs=own["costs"], limits={k: v for k, v in own["limits"].items() if k != "lock"})
-    s = {"sym": inst.sym, "desk": inst.desk, "days": [[pick["day"], pick["src"]]], "cur": 0, "done": False,
+    s = {"sym": inst.sym, "desk": inst.desk, "days": [[pick["day"], day.src]], "cur": 0, "done": False,
          "tries": [{"now": now, "d": 0, "from": None, "eq": st["cash"], "st": st, "journal": [], "equity": [], "saves": [], "acts": []}]}
     book = Book(s)
     book._save(-1)
@@ -560,4 +629,5 @@ def choices(user_id: int, sym: str) -> dict:
     inst = resolve(sym)
     if not inst:
         raise desk.Refused("Choose an instrument.")
-    return {"sym": inst.sym, "desk": inst.desk, "days": available(inst), "sessions": sessions(user_id)}
+    kept = [i.sym for i in filter(None, map(resolve, config.TAPE_SYMBOLS)) if i.desk == "IN"] if config.TAPE else []
+    return {"sym": inst.sym, "desk": inst.desk, "days": available(inst), "sessions": sessions(user_id), "who": history.trades_from(), "kept": kept, "keep": int(config.TAPE_DAYS)}

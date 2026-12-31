@@ -1,16 +1,17 @@
 // Expiry selector and option chain. The table is built once per (instrument, expiry, strikes,
 // columns, spot position) and then updated cell by cell, so focus and scroll survive each poll.
+// Strikes being bought or sold in the ticket, held, or on order are marked in the table (see marks).
 import { S, getPref, setPref, curDesk } from './state.js';
 import { serverNow } from './api.js';
 import { getChain, expiryInfo } from './pricing.js';
-import { feedStatus, warm, POLL_ACTIVE_MS } from './market.js';
-import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, cutoff, timeIn, DESKS, cpLabel, motion } from './util.js';
+import { feedStatus, warm, pace } from './market.js';
+import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, cutoff, timeIn, DESKS, cpLabel, motion, num, setHtml } from './util.js';
 
 let nSide = +getPref('nside', 10);
 let greeks = getPref('greeks', '0') === '1';
 let panel = getPref('chainPanel', 'oi');        // which view: oi | gamma
 let showOi = getPref('chainOi', '0') === '1';   // that view instead of the table
-let built = { key: '', refs: new Map(), cols: null };
+let built = { key: '', refs: new Map(), cols: null, painted: '' };
 let centeredFor = '';
 let handlers = { pick: () => {}, expiry: () => {}, retry: () => {} };
 
@@ -162,7 +163,7 @@ export function renderNotices() {
   const items = [];
   const r = S.rollNotice;
   if (r && r.u === u) {
-    items.push(`<div class="notice">${icon('hourglass')}<span class="grow">The <b>${esc(shortDate(r.from))}</b> expiry closed at ${cutoff(r.from, dk)}, so it can no longer be traded. Now showing <b>${esc(r.to ? shortDate(r.to) : r.toLabel)}</b>. Positions on the closed expiry settle automatically at intrinsic value.</span>
+    items.push(`<div class="notice">${icon('hourglass')}<span class="grow">The <b>${esc(shortDate(r.from))}</b> expiry closed at ${cutoff(r.from, dk, u)}, so it can no longer be traded. Now showing <b>${esc(r.to ? shortDate(r.to) : r.toLabel)}</b>. Positions on the closed expiry settle automatically at intrinsic value.</span>
       <button type="button" class="btn btn-quiet btn-sm" data-dismiss-roll>Dismiss</button></div>`);
   }
   const a = expiryInfo(u, S.active[u]);
@@ -170,7 +171,7 @@ export function renderNotices() {
     items.push(`<div class="notice info">${icon('info')}<span class="grow">This expiry was moved from ${esc(weekday(a.shifted_from))} ${esc(shortDate(a.shifted_from))} to ${esc(weekday(a.code))} ${esc(shortDate(a.code))} because of an exchange holiday.</span></div>`);
   }
   if (ch && st.err) {
-    items.push(`<div class="notice">${icon('alert')}<span class="grow">Couldn't refresh ${esc(u)}: ${esc(st.err.msg)} Showing data from ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}. Retrying every ${POLL_ACTIVE_MS / 1000} s.</span>
+    items.push(`<div class="notice">${icon('alert')}<span class="grow">Couldn't refresh ${esc(u)}: ${esc(st.err.msg)} Showing data from ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}. Retrying every ${pace() / 1000} s.</span>
       <button type="button" class="btn btn-secondary btn-sm" data-retry>${icon('refresh', 'ic-sm')}Retry now</button></div>`);
   } else if (ch && ch.stale) {
     items.push(`<div class="notice">${icon('alert')}<span class="grow">${esc(ch.source.split(' (')[0])} is not answering right now. These are the last prices received, from ${esc(timeIn(ch.data_time, dk, true))}. Paper Desk keeps asking.</span></div>`);
@@ -180,17 +181,67 @@ export function renderNotices() {
   box.innerHTML = items.join('');
 }
 
+// ------------------------------------------------------------------ what the user has at each strike
+/** Contracts of this expiry that are in the ticket (leg), held or on order: Map `${strike}|${C or P}` ->
+ *  { leg: signed lots, held: signed lots, order: signed lots }. */
+export function marks(u, exp, lot) {
+  const out = new Map(), st = S.pf[curDesk()];
+  const add = (x, what, lots) => {
+    if (x.u !== u || x.exp !== exp || x.c === 'F') return;
+    const k = `${+x.K}|${x.c}`, m = out.get(k) || { leg: 0, held: 0, order: 0 };
+    m[what] += lots;
+    out.set(k, m);
+  };
+  for (const l of S.basket) add(l, 'leg', l.s * l.lots);
+  for (const p of st ? st.pos : []) add(p, 'held', p.q / lot);
+  for (const o of st ? st.pendingOrders : []) add(o, 'order', o.q / lot);
+  return out;
+}
+const lotsText = n => `${num(Math.abs(n), 'IN', 2, 0)} lot${Math.abs(n) === 1 ? '' : 's'}`;
+/** The same in words, for the tooltip and for screen readers. */
+export function markWords(m) {
+  const say = (n, plus, minus) => (n ? `${n > 0 ? plus : minus} ${lotsText(n)}` : '');
+  return [say(m.leg, 'Buying', 'Selling'), say(m.held, 'You hold', 'You are short'), say(m.order, 'Order to buy', 'Order to sell')].filter(Boolean).join('. ');
+}
+const pill = (cls, text) => `<span class="mk ${cls}">${text}</span>`;
+function markTags(m) {
+  const n = v => num(Math.abs(v), 'IN', 2, 0);
+  const word = m.leg > 0 ? 'BUY' : 'SELL';
+  return (m.leg ? pill(m.leg > 0 ? 'buy' : 'sell', `${narrow.matches ? word[0] : word} ${n(m.leg)}`) : '')
+    + (m.held ? pill(`own ${m.held > 0 ? 'long' : 'short'}`, `${m.held > 0 ? '+' : '−'}${n(m.held)}`) : '')
+    + (m.order ? pill('wait', `${m.order > 0 ? '+' : '−'}${n(m.order)}…`) : '');
+}
+
+/** Colour the cells and put the tags next to the strike. Only touches the page when something has changed. */
+function paintMarks(ch) {
+  const m = marks(S.und, ch.expiry, ch.lot), key = built.key + narrow.matches + JSON.stringify([...m]);
+  if (key === built.painted) return;
+  built.painted = key;
+  for (const [k, ref] of built.refs) {
+    for (const side of ['C', 'P']) {
+      const x = m.get(`${+k}|${side}`), tone = x ? x.leg > 0 ? 'buying' : x.leg < 0 ? 'selling' : x.held > 0 ? 'holding long' : x.held < 0 ? 'holding short' : 'waiting' : '';
+      for (const td of [...Object.values(ref[side]), ref.act[side]]) td.dataset.mark = tone;
+      const tag = ref.tag[side], html = x ? markTags(x) : '', words = x ? markWords(x) : '';
+      if (tag.innerHTML !== html) tag.innerHTML = html;
+      tag.title = words;
+      for (const b of ref.act[side].querySelectorAll('button')) b.setAttribute('aria-pressed', String(!!x && Math.sign(x.leg) === +b.dataset.s));
+    }
+  }
+}
+
 // ------------------------------------------------------------------ chain table
+/** The strikes around the price, and any other strike the user has something at. */
 function visible(ch) {
-  const i = Math.max(0, ch.rows.findIndex(r => r.k === ch.atm_strike));
-  return ch.rows.slice(Math.max(0, i - nSide), i + nSide + 1);
+  const i = Math.max(0, ch.rows.findIndex(r => r.k === ch.atm_strike)), a = Math.max(0, i - nSide), z = i + nSide;
+  const m = marks(S.und, ch.expiry, ch.lot);
+  return ch.rows.filter((r, n) => (n >= a && n <= z) || m.has(`${+r.k}|C`) || m.has(`${+r.k}|P`));
 }
 function columns(ch) {
   const has = k => ch.rows.some(r => C[k].get(r.C) != null || C[k].get(r.P) != null);
   const call = (greeks ? GREEK_COLS : QUOTE_COLS).filter(k => has(k) && !(narrow.matches && C[k].opt));
   const put = greeks ? [...call].reverse() : ['mark', 'bid', 'ask', 'iv', 'chg', 'vol', 'oi'].filter(k => call.includes(k));
   const has2 = (f, v) => ch.rows.some(r => [r.C, r.P].some(q => q.src && q.src[f] === v));
-  const mixed = f => has2(f, 'exchange') && has2(f, 'model');
+  const mixed = f => has2(f, 'model') && (has2(f, 'exchange') || has2(f, 'price'));
   return { call, put, mixed: { mark: ch.feed !== 'model' && has2('mark', 'model'), iv: mixed('iv'), greeks: mixed('greeks') } };
 }
 const spotIndex = (rows, S0) => { let i = 0; while (i < rows.length && rows[i].k < S0) i++; return i; };
@@ -207,7 +258,7 @@ export function renderChain() {
   $('#chainWrap').hidden = false;                // also in the OI view when the chain failed: it holds the retry
   $('#oiView').hidden = true;
   if (!ch) {
-    built = { key: '', refs: new Map(), cols: null };
+    built = { key: '', refs: new Map(), cols: null, painted: '' };
     const err = S.chainErr[u];
     table.innerHTML = err
       ? `<tbody><tr><td class="chain-state"><p><b>Couldn't load the ${esc(u)} option chain.</b></p><p>${esc(err.msg)}</p>
@@ -215,7 +266,7 @@ export function renderChain() {
       : `<tbody>${Array.from({ length: 11 }, () => `<tr class="chain-skel"><td><span class="skel"></span></td><td><span class="skel"></span></td><td><span class="skel"></span></td><td><span class="skel"></span></td></tr>`).join('')}</tbody>`;
     const rb = table.querySelector('[data-retry-chain]');
     if (rb) rb.addEventListener('click', () => handlers.retry());
-    $('#chainFoot').innerHTML = '';
+    setHtml($('#chainFoot'), '');
     return;
   }
   const rows = visible(ch), cols = columns(ch), si = spotIndex(rows, ch.spot);
@@ -225,15 +276,15 @@ export function renderChain() {
   const head = k => `<th scope="col" class="${C[k].opt ? 'opt-col' : ''}" title="${esc(C[k].t)}">${C[k].h}</th>`;
   const sideCells = (r, side, list) => list.map(k => `<td class="${C[k].cls || ''} ${C[k].opt ? 'opt-col' : ''} ${side === 'P' ? 'puts-side' : ''}" data-col="${k}" data-side="${side}" data-k="${r.k}"></td>`).join('');
   const bs = (r, c) => `<td class="act"><span class="bs">
-      <button type="button" class="b" data-k="${r.k}" data-c="${c}" data-s="1" aria-label="Buy ${strike(r.k)} ${cpLabel(c)}">B</button>
-      <button type="button" class="s" data-k="${r.k}" data-c="${c}" data-s="-1" aria-label="Sell ${strike(r.k)} ${cpLabel(c)}">S</button></span></td>`;
+      <button type="button" class="b" data-k="${r.k}" data-c="${c}" data-s="1" aria-pressed="false" aria-label="Buy ${strike(r.k)} ${cpLabel(c)}">B</button>
+      <button type="button" class="s" data-k="${r.k}" data-c="${c}" data-s="-1" aria-pressed="false" aria-label="Sell ${strike(r.k)} ${cpLabel(c)}">S</button></span></td>`;
   const total = cols.call.length + cols.put.length + 3;
   let body = '';
   rows.forEach((r, i) => {
     if (i === si) body += `<tr class="spot-row" aria-hidden="true"><td colspan="${total}"><div class="spot-line"><span>Spot ${esc(px(ch.spot, dk))}</span></div></td></tr>`;
     const atm = r.k === ch.atm_strike;
     body += `<tr data-row="${r.k}" class="${atm ? 'atm' : ''}">${sideCells(r, 'C', cols.call)}${bs(r, 'C')}
-      <th scope="row" class="k">${strike(r.k)}${atm ? '<span class="atm-tag">ATM</span>' : ''}</th>
+      <th scope="row" class="k"><div class="kw"><span class="mks c"></span><span>${strike(r.k)}${atm ? '<span class="atm-tag">ATM</span>' : ''}</span><span class="mks p"></span></div></th>
       ${bs(r, 'P')}${sideCells(r, 'P', cols.put)}</tr>`;
   });
   if (si === rows.length) body += `<tr class="spot-row" aria-hidden="true"><td colspan="${total}"><div class="spot-line"><span>Spot ${esc(px(ch.spot, dk))}</span></div></td></tr>`;
@@ -243,16 +294,18 @@ export function renderChain() {
     <tbody>${body}</tbody>`;
   table.querySelectorAll('td[data-col]').forEach(td => {
     const k = +td.dataset.k;
-    if (!refs.has(k)) refs.set(k, { C: {}, P: {} });
+    if (!refs.has(k)) refs.set(k, { C: {}, P: {}, act: {}, tag: {} });
     refs.get(k)[td.dataset.side][td.dataset.col] = td;
     const itm = td.dataset.side === 'C' ? k < ch.spot : k > ch.spot;
     if (itm) td.classList.add('itm');
   });
   table.querySelectorAll('tr[data-row]').forEach(tr => {
     const k = +tr.dataset.row;
-    tr.querySelectorAll('td.act').forEach((td, i) => { if ((i === 0 ? k < ch.spot : k > ch.spot)) td.classList.add('itm'); });
+    const ref = refs.get(k);
+    tr.querySelectorAll('td.act').forEach((td, i) => { if ((i === 0 ? k < ch.spot : k > ch.spot)) td.classList.add('itm'); ref.act[i ? 'P' : 'C'] = td; });
+    ref.tag = { C: tr.querySelector('.mks.c'), P: tr.querySelector('.mks.p') };
   });
-  built = { key, refs, cols };
+  built = { key, refs, cols, painted: '' };
   updateChain();
   const ck = `${u}|${ch.expiry}|${nSide}`;
   if (centeredFor !== ck) { centeredFor = ck; requestAnimationFrame(() => centerAtm(false)); }
@@ -300,20 +353,25 @@ export function updateChain() {
       }
     }
   }
+  paintMarks(ch);
   renderFoot(ch, built.cols);
 }
 
 function renderFoot(ch, cols) {
-  const dk = curDesk(), m = ch.methods || {};
+  const dk = curDesk(), how = ch.methods || {};
   const parts = [
-    `<span><b>Marks:</b> ${esc(m.mark || ch.source)}</span>`,
-    `<span><b>IV:</b> ${esc(m.iv || '')}</span>`,
-    `<span><b>Greeks:</b> ${esc(m.greeks || '')} · Θ per day, ν per vol point</span>`,
+    `<span><b>Marks:</b> ${esc(how.mark || ch.source)}</span>`,
+    `<span><b>IV:</b> ${esc(how.iv || '')}</span>`,
+    `<span><b>Greeks:</b> ${esc(how.greeks || '')} · Θ per day, ν per vol point</span>`,
     `<span><span class="legend-swatch" aria-hidden="true"></span>In the money</span>`,
   ];
+  const m = [...marks(S.und, ch.expiry, ch.lot).values()];
+  if (m.some(x => x.leg)) parts.push(`<span>${pill('buy', 'BUY')} ${pill('sell', 'SELL')} in your ticket, with the number of lots</span>`);
+  if (m.some(x => x.held)) parts.push(`<span>${pill('own long', '+1')} ${pill('own short', '−1')} lots you hold or are short</span>`);
+  if (m.some(x => x.order)) parts.push(`<span>${pill('wait', '+1…')} waiting order</span>`);
   if (cols.mixed.mark || cols.mixed.iv || cols.mixed.greeks) parts.push('<span><span class="model-val">Italic</span> = Black-Scholes estimate</span>');
-  parts.push(`<span><b>Data as of</b> ${esc(timeIn(ch.data_time || ch.server_time, dk, true))} · polled every ${POLL_ACTIVE_MS / 1000} s, not tick-by-tick</span>`);
-  $('#chainFoot').innerHTML = parts.join('');
+  parts.push(`<span><b>Data as of</b> ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}${S.replay ? '' : ` · refreshed every ${pace() / 1000} s`}</span>`);
+  setHtml($('#chainFoot'), parts.join(''));
 }
 
 export function centerAtm(smooth) {

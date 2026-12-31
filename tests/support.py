@@ -8,7 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("PAPERDESK_DB", str(Path(tempfile.mkdtemp()) / "test.db"))
-os.environ.update(WARM_SYMBOLS="", FEATURE_TAPE="0", FEATURE_CLOSES="0")
+os.environ.update(WARM_SYMBOLS="", FEATURE_TAPE="0", FEATURE_CLOSES="0", FEATURE_OPEN_HISTORY="0", BROKER_ONLY="0",
+                  **{k: "" for k in ("UPSTOX_TOKEN", "GROWW_API_KEY", "GROWW_ACCESS_TOKEN", "KITE_API_KEY", "TWELVE_DATA_API_KEY")})
 
 from app import db, portfolio  # noqa: E402
 

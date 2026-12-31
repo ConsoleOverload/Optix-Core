@@ -249,7 +249,7 @@ class Fallbacks(unittest.TestCase):
 
     def test_expired_request_rolls_forward(self):
         exps = expiry.build_expiries([dt.date(2030, 1, 1), dt.date(2030, 1, 8)], "IN")
-        chosen, rolled, note = market._pick_expiry(exps, "2020-01-07", "IN")
+        chosen, rolled, note = market._pick_expiry(exps, "2020-01-07", BY_SYM["NIFTY"])
         self.assertEqual((chosen["code"], rolled), ("2030-01-01", "2020-01-07"))
 
 

@@ -1,10 +1,12 @@
-"""Outgoing HTTP: pooled connections, a TTL cache with stale fallback, and per-provider circuit breakers."""
+"""Outgoing HTTP: pooled connections, a TTL cache with stale fallback, per-provider circuit breakers and budgets."""
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -36,6 +38,15 @@ def get(url: str, **kw) -> requests.Response:
         raise
 
 
+def post(url: str, **kw) -> requests.Response:
+    return _session.post(url, **kw)
+
+
+def quoted(text: str) -> str:
+    """Text as one piece of a path: M&M -> M%26M."""
+    return quote(text, safe="")
+
+
 def get_json(url: str, params: Optional[dict] = None, timeout: float = 8, headers: Optional[dict] = None) -> Any:
     r = get(url, params=params, timeout=timeout, headers=headers)
     r.raise_for_status()
@@ -64,14 +75,43 @@ class UpstreamError(Exception):
     pass
 
 
+SECRETS = set()      # the day's access tokens, which providers/ adds as it gets them
+
+
 def safe_error(err: object) -> str:
     """Error text fit for logs and API responses. HTTP errors quote the full URL, whose query string
-    can hold an API key, so query strings and any configured credential are removed."""
+    can hold an API key, so query strings and every credential are removed."""
     text = re.sub(r"\?[^\s'\")]*", "", str(err))
-    for secret in (config.TWELVE_DATA_KEY, config.GROWW_API_KEY, config.GROWW_API_SECRET, config.GROWW_ACCESS_TOKEN):
-        if secret:
-            text = text.replace(secret, "[hidden]")
+    for secret in sorted(SECRETS | config.credentials(), key=len, reverse=True):
+        text = text.replace(secret, "[hidden]")
     return text[:200]
+
+
+class Pace:
+    """A budget of requests to one provider: at most n in any `seconds`, for each (n, seconds) given. It stays below
+    the limits the provider publishes, because going over them repeatedly gets an address or an account blocked."""
+
+    def __init__(self, *limits: Tuple[int, float]):
+        self.limits, self._at, self._lock = limits, deque(maxlen=max(n for n, _ in limits)), threading.Lock()
+
+    def _free_in(self, now: float) -> float:
+        """Seconds until another request fits."""
+        at = self._at
+        return max((at[-n] + span - now for n, span in self.limits if len(at) >= n), default=0.0)
+
+    def take(self, patience: float = 0.0) -> None:
+        """Wait for a turn, up to `patience` seconds, or refuse."""
+        until = time.monotonic() + patience
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                wait = self._free_in(now)
+                if wait <= 0:
+                    self._at.append(now)
+                    return
+            if now + wait > until:
+                raise UpstreamError("the request budget for this provider is used up for the moment")
+            time.sleep(min(wait, 0.25))
 
 
 def _refused(err: Exception) -> bool:

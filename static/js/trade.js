@@ -10,7 +10,7 @@ import { toast, sound } from './ui.js';
 let ids = 0;
 /** Ids for legs in the ticket. Orders and positions get theirs from the server. */
 export const nextId = () => ++ids;
-export const legQty = l => l.s * l.lots * lotOf(l.u);
+export const legQty = l => l.s * l.lots * lotOf(l.u, l.exp);
 
 /** Estimated cost, margin and funds for a set of option legs at current market prices. */
 export function orderCheck(legs) {

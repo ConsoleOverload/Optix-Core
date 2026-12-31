@@ -4,9 +4,10 @@ Every chain response has the same shape whatever the source. Each cell says wher
 and Greeks came from (exchange, bid/ask midpoint, last trade or Black-Scholes model), and the
 chain reports when its data was produced and whether it is live, model or stale. Nothing that
 was not quoted by an exchange is presented as a quote: missing bid/ask stay empty. Source order:
-  NSE indices & stocks : NSE option-chain-v3 (live)      -> estimate from the last real option prices (surface.py)
-  SENSEX (BSE)         : Groww, if configured (live)    -> estimate from BSE's closing prices and Yahoo ^BSESN
-  (NSE names also try Groww, if configured, when NSE is unreachable)
+  NSE and BSE options  : the owner's broker, if one is set up (live, brokers.py: Groww, Zerodha or Upstox), then
+    NSE indices, stocks:   NSE option-chain-v3 (live, but often late) -> estimate from the last real option prices (surface.py)
+    SENSEX (BSE)       :   estimate from the last real option prices and Yahoo ^BSESN
+  With BROKER_ONLY=1 the second and third line never apply: no broker, no price.
   BTC / ETH            : Delta Exchange India options (live, with Greeks) -> Bybit -> Deribit -> model
   SOL                  : Bybit options (live, with Greeks) -> Deribit options -> model
   XAUUSD               : model anchored to live gold price, IV from CBOE Gold VIX (^GVZ)
@@ -19,10 +20,10 @@ import threading
 import time
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from . import bs, config, db, expiry, surface, tape
+from . import brokers, bs, config, db, expiry, history, surface, tape
 from .instruments import Instrument
 from .net import CACHE, ahead, safe_error
-from .providers import closes, crypto, groww, nse, yahoo
+from .providers import closes, crypto, nse, upstox, yahoo
 
 log = logging.getLogger("paperdesk.market")
 
@@ -35,6 +36,26 @@ _persist_lock = threading.Lock()
 
 class NoData(Exception):
     """No live or cached price exists for the instrument."""
+
+
+def expiry_ts(inst: Instrument, code: str) -> Optional[int]:
+    """When a contract of this instrument expires, ms; None for something that is no expiry code."""
+    return expiry.code_to_ts(code, inst.desk, inst.kind == "stock")
+
+
+def learn_holidays() -> int:
+    """Tell the calendar on which days NSE and BSE options do not trade. Returns how many are known."""
+    for ask in (nse.holidays, upstox.holidays):
+        try:
+            days = ask()
+        except Exception as e:  # noqa: BLE001 - the fixed national holidays are known anyway
+            log.info("holiday list: %s", safe_error(e))
+            continue
+        if days:
+            expiry.publish_holidays(days)
+            log.info("%d exchange holidays known for %d", len(days), days[0].year)
+            return 0
+    return 0
 
 
 # ------------------------------------------------------------------ spot
@@ -55,8 +76,12 @@ def _perp_index(symbol: str, ttl: float) -> dict:
 
 
 def _spot_sources(inst: Instrument):
-    """Yields (name, fn) in priority order; fn returns {'price','fetched','stale'[, 'time']}."""
+    """Yields (name, fn) in priority order; fn returns {'price','fetched','stale'[, 'time', 'source']}."""
     ttl = config.SPOT_TTL
+    if inst.desk == "IN" and brokers.enabled():
+        yield "Broker", lambda: {**brokers.price(inst), "stale": False}
+    if inst.desk == "IN" and config.BROKER_ONLY:
+        return
     if inst.kind == "crypto":
         yield "Bybit index", lambda: _perp_index(inst.perp, ttl)
         yield "Binance spot", lambda: crypto.binance_spot(f"{inst.sym}USDT", ttl)
@@ -70,6 +95,7 @@ def _spot_sources(inst: Instrument):
         yield "Yahoo Finance", lambda: yahoo.quote_price(inst.yahoo, ttl)
         if inst.sym in NSE_INDEX:
             yield "NSE index list", lambda: nse.index_price(NSE_INDEX[inst.sym], ttl)
+        yield "Upstox price history", lambda: history.last_price(inst, ttl)
 
 
 def get_spot(inst: Instrument) -> dict:
@@ -86,11 +112,11 @@ def get_spot(inst: Instrument) -> dict:
         if px is None:
             errors.append(f"{name}: no usable price")
             continue
-        out = {"price": float(px), "source": name, "stale": bool(r.get("stale")),
+        out = {"price": float(px), "source": r.get("source") or name, "stale": bool(r.get("stale")),
                "time": int(r.get("time") or r.get("fetched") or time.time() * 1000),
                "fetched": int(r.get("fetched") or time.time() * 1000)}
         if not out["stale"]:
-            _remember(inst.sym, out["price"], name)
+            _remember(inst.sym, out["price"], out["source"])
             return out
         fallback = fallback or out
     if fallback:
@@ -114,8 +140,11 @@ def prev_close(inst: Instrument) -> Optional[float]:
     try:
         if inst.kind == "crypto":
             return _pos(crypto.perp_ticker(inst.perp, config.SPOT_TTL).get("prev"))
-        s = expiry.session(inst.desk, inst.kind)
-        return _pos(yahoo.prev_close(inst.yahoo, s["next_ts"] - expiry.NSE_DAY_MS if s["state"] == "open" else None))
+        known = brokers.price(inst) if brokers.enabled() else None
+        if config.BROKER_ONLY or (known and known["prev"]):
+            return _pos(known["prev"]) if known else None
+        open_ = expiry.session(inst.desk, inst.kind)["state"] == "open"
+        return _pos(yahoo.prev_close(inst.yahoo, expiry.nse_open(dt.datetime.now(expiry.IST).date()) if open_ else None))
     except Exception:
         _no_prev[inst.sym] = time.time() + 60
         return None
@@ -194,7 +223,7 @@ def to_tick(currency: str, x: float) -> float:
     return max(_tick(currency, x), _round(currency, x))
 
 
-def _pick_expiry(exps: List[dict], requested: Optional[str], desk: str, now: Optional[int] = None) -> Tuple[dict, Optional[str], Optional[str]]:
+def _pick_expiry(exps: List[dict], requested: Optional[str], inst: Instrument, now: Optional[int] = None) -> Tuple[dict, Optional[str], Optional[str]]:
     """Returns (chosen expiry, rolled_from, notice)."""
     if not exps:
         raise NoData("no live expiries")
@@ -202,7 +231,7 @@ def _pick_expiry(exps: List[dict], requested: Optional[str], desk: str, now: Opt
     if requested and requested in by:
         return by[requested], None, None
     if requested:
-        ts = expiry.code_to_ts(requested, desk)
+        ts = expiry_ts(inst, requested)
         if ts is not None and ts <= (now or expiry.now_ms()):
             return exps[0], requested, f"{requested} has expired - switched to next expiry {exps[0]['label']}"
         return exps[0], None, f"Expiry {requested} is not listed - showing {exps[0]['label']}"
@@ -268,7 +297,11 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
     """Merge exchange quotes with the model. `estimated`: `quotes` holds only volatilities worked out from
     earlier prices (surface.py), so nothing in the result may be called an exchange's. Every strike gets a mark, IV and Greeks; each cell's
     `src` says which values are exchange-reported and which are Black-Scholes. Bid/ask/last are
-    only ever exchange values (None when the exchange did not quote them)."""
+    only ever exchange values (None when the exchange did not quote them).
+
+    A quote may also carry   calc  its volatility was worked out from its own real price ("price" in `src`)
+                             est   a model price made elsewhere, which stands in for the mark
+                             old   its last trade is too long ago to say what it is worth now"""
     # time to expiry in whole minutes (5 s on the last day): the model's values then change only when
     # that matters, so an unchanged chain can be recognised as unchanged
     now = now or expiry.now_ms()
@@ -309,8 +342,10 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
             if mark is None:
                 if bid and ask:
                     mark, msrc = (bid + ask) / 2, "mid"
-                elif ltp:
+                elif ltp and not q.get("old"):
                     mark, msrc = ltp, "last"
+                elif q.get("est"):
+                    mark, msrc = q["est"], "model"
             if mark is None or mark < bs.intrinsic(S, K, cp) * 0.97:
                 mark, msrc = g["price"], "model"
             # floor at one tick so a buy is never free
@@ -318,7 +353,7 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
             xq = {x: _finite(q.get(x)) for x in ("delta", "gamma", "theta", "vega")}
             xg = all(v is not None for v in xq.values())
             chg = _finite(q.get("chg_pct"))
-            src = {"mark": msrc, "iv": "exchange" if iv_x and not estimated else "model", "greeks": "exchange" if xg else "model"}
+            src = {"mark": msrc, "iv": "model" if not iv_x or estimated or q.get("est") else "price" if q.get("calc") else "exchange", "greeks": "exchange" if xg else "model"}
             for k_, v_ in src.items():
                 counts[k_][v_] = counts[k_].get(v_, 0) + 1
             row[cp] = {
@@ -354,6 +389,8 @@ def _methods(counts: dict, venue: Optional[str], iv_anchor: Optional[str]) -> di
         greeks = f"Exchange-reported ({venue})"
     elif only("greeks", "model") and only("iv", "exchange"):
         greeks = f"Black-Scholes, from {venue or 'exchange'} implied volatility"
+    elif only("greeks", "model") and only("iv", "price"):
+        greeks = "Black-Scholes, from the volatility in each option's price"
     elif only("greeks", "model"):
         greeks = "Black-Scholes model" + (f" (IV anchored to {iv_anchor})" if iv_anchor else "")
     else:
@@ -366,13 +403,20 @@ def _methods(counts: dict, venue: Optional[str], iv_anchor: Optional[str]) -> di
                  "model": "Black-Scholes where no usable quote"}
         mark = ", ".join(parts[k] for k in ("exchange", "mid", "last", "model") if k in marks)
     iv = (f"{venue} implied volatility" if only("iv", "exchange") else
+          "Worked out from each option's price" if only("iv", "price") else
+          "Worked out from each option's price, model smile elsewhere" if "price" in counts.get("iv", {}) else
           ("Model smile" + (f" anchored to {iv_anchor}" if iv_anchor else "")) if only("iv", "model") else
           f"{venue} where reported, model smile elsewhere")
     return {"mark": mark, "iv": iv, "greeks": greeks}
 
 
 # ------------------------------------------------------------------ per-venue chains
-def _lot(inst: Instrument) -> float:
+def _lot(inst: Instrument, code: Optional[str] = None) -> float:
+    """Contract size, of the expiry `code` if one is given: exchanges bring in a new size with a new expiry."""
+    if code and inst.desk == "IN":
+        lot = closes.lot(inst, dt.date.fromisoformat(code))
+        if lot:
+            return lot
     if inst.nse:
         lots = nse.lot_sizes()
         if inst.nse in lots:
@@ -387,14 +431,17 @@ def _std_weekday(inst: Instrument) -> Optional[int]:
     return 3 if inst.calendar == "bse_sensex" else 1
 
 
+def _india(inst: Instrument, dates: Iterable[dt.date]) -> List[dict]:
+    return expiry.build_expiries(dates, "IN", limit=8, std_weekday=_std_weekday(inst), stock=inst.kind == "stock")
+
+
 def _calendar_expiries(inst: Instrument) -> List[dict]:
     if inst.desk == "IN":      # what the exchange listed at the last close: right about holidays, unlike the rules
-        listed = expiry.build_expiries(closes.expiries(inst), "IN", limit=8, std_weekday=_std_weekday(inst))
+        listed = _india(inst, closes.expiries(inst))
         if listed:
             return listed
-    today = dt.datetime.now(expiry.IST if inst.desk == "IN" else expiry.UTC).date()
-    return expiry.build_expiries(expiry.calendar_dates(inst.calendar, today), inst.desk, limit=8,
-                                 std_weekday=_std_weekday(inst))
+        return _india(inst, expiry.calendar_dates(inst.calendar, dt.datetime.now(expiry.IST).date()))
+    return expiry.build_expiries(expiry.calendar_dates(inst.calendar, dt.datetime.now(expiry.UTC).date()), inst.desk, limit=8)
 
 
 def _nse_expiries(inst: Instrument, shared: bool) -> Tuple[List[dict], str]:
@@ -403,12 +450,12 @@ def _nse_expiries(inst: Instrument, shared: bool) -> Tuple[List[dict], str]:
     stock = inst.kind == "stock"
     months = nse.stock_months() if shared and stock and not CACHE.peek(("nse_ci", inst.nse)) else []
     if months:
-        exps = expiry.build_expiries(months, "IN", limit=8, std_weekday=_std_weekday(inst))
+        exps = _india(inst, months)
         if exps:
             return exps, "shared"
     try:
         ci = nse.contract_info(inst.nse, stock)
-        exps = expiry.build_expiries(ci["expiries"], "IN", limit=8, std_weekday=_std_weekday(inst))
+        exps = _india(inst, ci["expiries"])
         if exps:
             return exps, "listed"
     except Exception as e:
@@ -429,7 +476,7 @@ def _model_chain(inst, exps, chosen, notes, n_side, extra, step_frac=0.0075) -> 
     if past:
         spot = get_spot(inst)
         if not inst.nse:
-            notes.append(f"BSE does not offer its live option prices for free. These are estimated from {past.what}, moved to the present SENSEX")
+            notes.append(f"BSE does not offer its live option prices without a broker. These are estimated from {past.what}, moved to the present SENSEX")
         return _estimate(inst, spot["price"], spot, exps, chosen, past.moved(spot["price"]), past.what, notes, n_side, extra)
     if inst.desk == "IN" and CACHE.waits(("yq", inst.yahoo), config.SPOT_TTL):
         ahead(lambda: model_atm_vol(inst))      # while the spot price is fetched
@@ -442,32 +489,54 @@ def _model_chain(inst, exps, chosen, notes, n_side, extra, step_frac=0.0075) -> 
             "live": False, "stale": spot["stale"], "data_time": spot.get("time") or expiry.now_ms()}
 
 
-def _groww_chain(inst, exps, chosen, notes, n_side, extra) -> Optional[dict]:
-    """Live chain from Groww, or None when it is not configured or not answering."""
-    if not groww.enabled():
-        return None
-    try:
-        c = groww.chain(inst.nse or inst.sym, "NSE" if inst.nse else "BSE",
-                        dt.date.fromisoformat(chosen["code"]), config.CHAIN_TTL)
-    except Exception as e:
-        log.info("Groww chain failed for %s: %s", inst.sym, safe_error(e))
-        notes.append("The Groww feed is configured but not answering right now")
-        return None
-    S = c["spot"]
-    if not c["stale"]:
-        _remember(inst.sym, S, "Groww option chain")
-    body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, extra=extra)
-    spot = {"price": S, "source": "Groww option chain (underlying value)", "stale": c["stale"],
-            "time": c["fetched"], "fetched": c["fetched"]}
-    return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": "Groww", "iv_anchor": None,
-            "source": "Groww option chain", "live": True, "stale": c["stale"], "data_time": c["fetched"]}
+def _chain_broker(inst, requested, n_side, extra=()) -> Tuple[Optional[dict], List[str]]:
+    """(the chain from the first broker with fresh prices, names of those that did not answer). A chain that is stale
+    is returned only if no broker has anything better."""
+    old, away = None, []
+    for b in brokers.enabled():
+        try:
+            exps = _india(inst, brokers.expiries(b, inst))
+            chosen, rolled, notice = _pick_expiry(exps, requested, inst)
+            c = brokers.chain(b, inst, dt.date.fromisoformat(chosen["code"]), _lot(inst, chosen["code"]))
+        except Exception as e:  # noqa: BLE001 - the next broker, or the sources that need no account
+            log.info("%s failed for %s: %s", b.NAME, inst.sym, safe_error(e))
+            away.append(b.NAME)
+            continue
+        S, venue = c["spot"], brokers.venue(b, inst)
+        body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, fwd=c["seen"], extra=extra)
+        spot = {"price": S, "source": f"{b.NAME} (with the option chain)", "stale": c["stale"], "time": c["as_of"], "fetched": c["fetched"]}
+        res = {"S": S, "spot": spot, "body": body, "notes": [notice] if notice else [], "venue": venue, "iv_anchor": None,
+               "source": f"{b.NAME} option chain", "live": True, "stale": c["stale"], "data_time": c["as_of"], "exps": exps, "chosen": chosen, "rolled": rolled,
+               "every": max(1500, int(brokers.ttl(b, inst, dt.date.fromisoformat(chosen["code"])) * 1000)) if expiry.session("IN", inst.kind)["state"] == "open" else None}
+        if not c["stale"]:
+            _remember(inst.sym, S, spot["source"])
+            tape.offer(inst, chosen["code"], c["as_of"], S, c["rows"], _lot(inst, chosen["code"]), body["oi"], venue)
+            return res, away
+        old = old or res
+        away.append(b.NAME)
+    return old, away
+
+
+def _chain_india(inst, requested, n_side, extra=()) -> dict:
+    res, away = _chain_broker(inst, requested, n_side, extra)
+    if res and (not res["stale"] or config.BROKER_ONLY):
+        return res
+    if config.BROKER_ONLY:
+        raise NoData(f"{' and '.join(away)} {'is' if len(away) == 1 else 'are'} not answering, and this server takes Indian prices from nowhere else (BROKER_ONLY)." if away else
+                     "No broker is signed in, and this server takes Indian prices from nowhere else (BROKER_ONLY). See .env.example.")
+    other = (_chain_nse if inst.nse else _chain_calendar_model)(inst, requested, n_side, extra)
+    if res and (other["stale"] or not other["live"]):
+        return res      # a broker's prices of a minute ago are better than an estimate
+    if away:
+        other["notes"].append(f"{' and '.join(away)} is set up on this server but not answering right now, so these prices come from elsewhere")
+    return other
 
 
 def _chain_nse(inst, requested, n_side, extra=(), shared=True):
     if CACHE.waits(("yprev", inst.yahoo), 900):
         ahead(lambda: prev_close(inst), nse.lot_sizes)      # needed below: fetched while NSE answers
     exps, origin = _nse_expiries(inst, shared)
-    chosen, rolled, notice = _pick_expiry(exps, requested, "IN")
+    chosen, rolled, notice = _pick_expiry(exps, requested, inst)
     notes = [notice] if notice else []
     if origin == "rules":
         notes.append("Expiry dates come from the NSE rules calendar (NSE's own list was unreachable)")
@@ -481,7 +550,7 @@ def _chain_nse(inst, requested, n_side, extra=(), shared=True):
             _remember(inst.sym, S, "NSE option chain")
         body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, extra=extra)
         if not c["stale"]:
-            tape.offer(inst, chosen["code"], c.get("as_of"), S, c["rows"], _lot(inst), body["oi"])
+            tape.offer(inst, chosen["code"], c.get("as_of"), S, c["rows"], _lot(inst, chosen["code"]), body["oi"], "NSE")
         spot = {"price": S, "source": "NSE option chain (underlying value)", "stale": c["stale"],
                 "time": c.get("as_of") or c["fetched"], "fetched": c["fetched"]}
         return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": "NSE", "iv_anchor": None,
@@ -491,12 +560,10 @@ def _chain_nse(inst, requested, n_side, extra=(), shared=True):
         log.info("NSE chain failed for %s: %s", inst.sym, e)
         if origin == "shared":
             return _chain_nse(inst, requested, n_side, extra, shared=False)
-    res = _groww_chain(inst, exps, chosen, notes, n_side, extra)
-    if not res:
-        res = _model_chain(inst, exps, chosen, notes, n_side, extra)
-        real = surface.anchor(inst, chosen["code"], chosen["ts"], RATE[inst.currency])
-        notes.append(f"NSE's option prices are not arriving right now. These are estimated from {real.what}, moved to the present price of {inst.sym}" if real else
-                     "NSE's option prices are not arriving right now; these come from the Black-Scholes model alone and can be far off")
+    res = _model_chain(inst, exps, chosen, notes, n_side, extra)
+    real = surface.anchor(inst, chosen["code"], chosen["ts"], RATE[inst.currency])
+    notes.append(f"NSE's option prices are not arriving right now. These are estimated from {real.what}, moved to the present price of {inst.sym}" if real else
+                 "NSE's option prices are not arriving right now; these come from the Black-Scholes model alone and can be far off")
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
@@ -516,14 +583,14 @@ def _chain_delta(inst, requested, n_side, extra=()) -> Optional[dict]:
     exps = _delta_expiries(data)
     if not exps:
         return None
-    chosen, rolled, notice = _pick_expiry(exps, requested, "GL")
+    chosen, rolled, notice = _pick_expiry(exps, requested, inst)
     quotes, S = data["chains"][expiry.code_date(chosen["code"])], _pos(data["underlying"])
     spot = {"price": S, "source": "Delta India index", "stale": data["stale"], "time": data["fetched"], "fetched": data["fetched"]} if S else get_spot(inst)
     S = spot["price"]
     body = _assemble(inst, S, exps, chosen, quotes, None, 0, n_side, extra=extra)
     if not data["stale"]:
         _remember(inst.sym, S, spot["source"])
-        tape.offer(inst, chosen["code"], data["fetched"], S, quotes, inst.lot, body["oi"])
+        tape.offer(inst, chosen["code"], data["fetched"], S, quotes, inst.lot, body["oi"], "Delta India")
     return {"S": S, "spot": spot, "body": body, "notes": [notice] if notice else [], "venue": "Delta India", "iv_anchor": None,
             "source": "Delta Exchange India options", "live": True, "stale": bool(data["stale"] or spot["stale"]),
             "data_time": data["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
@@ -594,7 +661,7 @@ def _chain_utc(inst, requested, n_side, extra=()):
         exps = expiry.build_expiries(chains.keys(), "GL", limit=10)
         if not exps:
             continue
-        chosen, rolled, notice = _pick_expiry(exps, requested, "GL")
+        chosen, rolled, notice = _pick_expiry(exps, requested, inst)
         if notice:
             notes.append(notice)
         quotes = chains[dt.date.fromisoformat(chosen["code"])]
@@ -602,12 +669,12 @@ def _chain_utc(inst, requested, n_side, extra=()):
         fwd = statistics.median(fwds) if fwds else None
         body = _assemble(inst, S, exps, chosen, quotes, None, 0, n_side, fwd=fwd, extra=extra)
         if not data["stale"]:
-            tape.offer(inst, chosen["code"], data["fetched"], S, quotes, inst.lot, body["oi"])
+            tape.offer(inst, chosen["code"], data["fetched"], S, quotes, inst.lot, body["oi"], venue)
         return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": venue, "iv_anchor": None,
                 "source": f"{venue} options", "live": True, "stale": bool(data["stale"] or spot["stale"]),
                 "data_time": data["fetched"], "exps": exps, "chosen": chosen, "rolled": rolled}
     exps = _calendar_expiries(inst)
-    chosen, rolled, notice = _pick_expiry(exps, requested, "GL")
+    chosen, rolled, notice = _pick_expiry(exps, requested, inst)
     if notice:
         notes.append(notice)
     notes.append("Expiry dates follow a standard crypto calendar because no option venue was reachable")
@@ -618,10 +685,9 @@ def _chain_utc(inst, requested, n_side, extra=()):
 
 def _chain_calendar_model(inst, requested, n_side, extra=()):
     exps = _calendar_expiries(inst)
-    chosen, rolled, notice = _pick_expiry(exps, requested, inst.desk)
+    chosen, rolled, notice = _pick_expiry(exps, requested, inst)
     notes = [notice] if notice else []
-    res = _groww_chain(inst, exps, chosen, notes, n_side, extra) if inst.desk == "IN" else None
-    res = res or _model_chain(inst, exps, chosen, notes, n_side, extra)
+    res = _model_chain(inst, exps, chosen, notes, n_side, extra)
     res.update(exps=exps, chosen=chosen, rolled=rolled)
     return res
 
@@ -634,8 +700,8 @@ def get_chain(inst: Instrument, requested: Optional[str] = None, n_side: int = 2
               extra: Iterable[float] = ()) -> dict:
     """Chain around spot. `extra` adds strikes held outside that window, so they are valued from the
     exchange's own quote rather than an estimate."""
-    if inst.nse:
-        res = _chain_nse(inst, requested, n_side, extra)
+    if inst.desk == "IN":
+        res = _chain_india(inst, requested, n_side, extra)
     elif inst.kind == "crypto":
         res = _chain_crypto(inst, requested, n_side, extra)
     else:
@@ -649,7 +715,7 @@ def present(inst: Instrument, res: dict, now: int, perp: Optional[dict], prev: O
     counts = body.pop("counts")
     return {
         "sym": inst.sym, "name": inst.name, "desk": inst.desk, "currency": inst.currency, "kind": inst.kind,
-        "lot": _lot(inst), "spot": res["S"], "spot_source": spot["source"], "spot_time": spot.get("time"),
+        "lot": _lot(inst, chosen["code"]), "spot": res["S"], "spot_source": spot["source"], "spot_time": spot.get("time"),
         "prev_close": prev,
         "perp": perp["mark"] if perp else None, "perp_symbol": perp["symbol"] if perp else None,
         "perp_stale": perp["stale"] if perp else None, "perp_venue": perp["venue"] if perp else None,
@@ -659,10 +725,27 @@ def present(inst: Instrument, res: dict, now: int, perp: Optional[dict], prev: O
         "methods": _methods(counts, res["venue"], res["iv_anchor"]),
         "source": res["source"], "venue": res["venue"], "live": res["live"], "stale": res["stale"],
         "feed": _feed(res["live"], res["stale"]), "data_time": res["data_time"],
-        "session": session,
+        "session": session, "every": res.get("every"),
         "notes": [n for n in res["notes"] if n],
         "server_time": now,
     }
+
+
+def live_quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int, str]:
+    """(spot, every listed strike, data time, venue) of an NSE or BSE expiry, from a live source or not at all."""
+    day = dt.date.fromisoformat(code)
+    for b in brokers.enabled():
+        try:
+            c = brokers.chain(b, inst, day, _lot(inst, code))
+        except Exception as e:  # noqa: BLE001 - the next one
+            log.info("%s failed for %s: %s", b.NAME, inst.sym, safe_error(e))
+            continue
+        return c["spot"], c["rows"], c["as_of"], brokers.venue(b, inst)
+    if not inst.nse or config.BROKER_ONLY:
+        raise NoData(f"No free feed reports open interest for {inst.sym} options, so this view needs a broker set up on the server." if not inst.nse else "The broker is not answering right now.")
+    shut = expiry.session("IN", inst.kind)["state"] == "closed"
+    c = nse.chain(inst.nse, inst.nse_type, day, max(config.CHAIN_TTL, 60) if shut else config.CHAIN_TTL)
+    return c["spot"], c["rows"], c.get("as_of") or c["fetched"], "NSE"
 
 
 def get_quote(inst: Instrument) -> dict:
@@ -678,6 +761,7 @@ def get_quote(inst: Instrument) -> dict:
 
 # ------------------------------------------------------------------ settlement
 FALLBACK_AFTER_MS = 6 * 3600_000  # if no historical print after 6h, settle at last known spot
+OFFICIAL_BY_MS = 5 * 3600_000     # NSE and BSE publish the settlement value in the evening; after this, work it out
 _retry: Dict[tuple, Tuple[int, int]] = {}      # (symbol, expiry) -> (failed lookups, do not ask again before)
 
 
@@ -691,7 +775,13 @@ def _expiry_sources(inst: Instrument, ts: int):
         yield "Bybit XAUT index at expiry", lambda: crypto.index_price_at("XAUTUSDT", ts)
         yield "Yahoo GC=F at expiry", lambda: yahoo.price_at(inst.yahoo, ts)
     else:
-        yield "Yahoo close at 15:30 IST", lambda: yahoo.price_at(inst.yahoo, ts, day_length=yahoo.NSE_DAY)
+        day, x = dt.datetime.fromtimestamp(ts / 1000, expiry.IST).date(), "NSE" if inst.nse else "BSE"
+        yield f"{x} official settlement value", lambda: closes.settled(inst, day)
+        if config.DAILY_CLOSES and expiry.now_ms() - ts < OFFICIAL_BY_MS:
+            return      # it is on its way: settle at the right number a few hours later, not at a near one now
+        if history.averages(day):
+            yield "average of the underlying from 15:00 to 15:30 IST", lambda: history.average(inst, day)
+        yield "Yahoo close at 15:30 IST", lambda: yahoo.price_at(inst.yahoo, min(ts, expiry.ts_ms(day, expiry.NSE_CUTOFF, expiry.IST)), day_length=yahoo.NSE_DAY)
 
 
 def settlement_price(inst: Instrument, expiry_ts: int) -> Optional[Tuple[float, str]]:

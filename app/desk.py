@@ -15,7 +15,7 @@ from .instruments import resolve
 from .portfolio import StateError, _int, _num, _text
 
 MAX_LEGS, MAX_LOTS = 20, 1000
-HOURS = "NSE and BSE trade from 09:15 to 15:30 IST"
+HOURS = "NSE and BSE options trade from 09:15 to 15:45 IST"
 
 
 class Refused(StateError):
@@ -176,7 +176,7 @@ def _leg(raw: dict, desk: str, now: int) -> dict:
         leg["lev"] = _num(raw.get("lev", 5), "leverage", 1, 50)
         return leg
     leg["K"], leg["exp"] = _num(raw.get("K"), "strike", 0), str(raw.get("exp") or "")
-    ts = expiry.code_to_ts(leg["exp"], desk)
+    ts = expiry.code_to_ts(leg["exp"], desk, inst.kind == "stock")
     if ts is None or ts <= now:
         raise Refused("A leg is on an expiry that has closed. Remove it first.")
     leg["expTs"] = ts

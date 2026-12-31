@@ -3,7 +3,10 @@ import { S, emit } from './state.js';
 import { api, serverNow } from './api.js';
 import { chainKey, getChain } from './pricing.js';
 
-export const POLL_ACTIVE_MS = 4000;
+const POLL_ACTIVE_MS = 4000;
+/** How often the chain on screen is asked for. With a broker set up on the server its prices are newer than that,
+ *  and the server says how often it is worth asking. */
+export const pace = () => { const ch = getChain(S.und, S.active[S.und]); return (!S.replay && ch && ch.every) || POLL_ACTIVE_MS; };
 export const POLL_AUX_MS = 9000;
 const STALE_AFTER_MS = 25000;   // our own polls failing this long => show data as stale
 

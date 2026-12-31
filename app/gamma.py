@@ -13,25 +13,23 @@ from typing import Dict, List, Optional, Tuple
 from . import bs, config, expiry, market
 from .instruments import Instrument
 from .net import ahead
-from .providers import crypto, nse
+from .providers import crypto
 
 REACH = 0.12           # strikes further than this from spot have next to no gamma
 GRID = 48              # prices tried when looking for the level where the sign changes
 
 
-def _quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int]:
-    """(spot, every listed strike, data time) of an expiry, from the exchange. Raises without a live source."""
-    day = expiry.code_date(code)
-    if inst.nse:
-        shut = expiry.session("IN", inst.kind)["state"] == "closed"
-        c = nse.chain(inst.nse, inst.nse_type, day, 60 if shut else config.CHAIN_TTL)
-        return c["spot"], c["rows"], c.get("as_of") or c["fetched"]
+def _quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int, str]:
+    """(spot, every listed strike, data time, venue) of an expiry, from the exchange. Raises without a live source."""
+    if inst.desk == "IN":
+        return market.live_quotes(inst, code)
+    day, delta = expiry.code_date(code), code.endswith(expiry.DELTA)
     if inst.kind != "crypto":
         raise market.NoData(f"No exchange reports open interest for {inst.sym} on a free feed, so its gamma exposure is unknown.")
-    c = (crypto.delta_options if code.endswith(expiry.DELTA) else crypto.bybit_options)(inst.sym, config.CHAIN_TTL)
+    c = (crypto.delta_options if delta else crypto.bybit_options)(inst.sym, config.CHAIN_TTL)
     if day not in c["chains"]:
         raise market.NoData("That expiry is not listed.")
-    return market.get_spot(inst)["price"], c["chains"][day], c["fetched"]
+    return market.get_spot(inst)["price"], c["chains"][day], c["fetched"], "Delta India" if delta else "Bybit"
 
 
 def _iv(row: dict, side: str) -> Optional[float]:
@@ -91,25 +89,25 @@ def _at_delta(spot: float, rows: Dict[float, dict], T: float, side: str) -> Opti
 
 def exposure(inst: Instrument, code: str) -> dict:
     try:
-        spot, rows, when = _quotes(inst, code)
+        spot, rows, when, venue = _quotes(inst, code)
     except (ValueError, market.NoData):
         raise
     except Exception:
         raise market.NoData("The exchange is not answering right now.") from None
-    now, ts = expiry.now_ms(), expiry.code_to_ts(code, inst.desk)
+    now, ts = expiry.now_ms(), market.expiry_ts(inst, code)
     if ts is None or ts <= now:
         raise market.NoData("That expiry has passed.")
     T = bs.years_to(ts, now)
     root = math.sqrt(T)
-    # NSE counts open interest in lots, Bybit and Delta in coins
-    book = _book(spot, rows, market._lot(inst) if inst.nse else 1.0)
+    # Indian open interest is counted in lots, that of Bybit and Delta in coins
+    book = _book(spot, rows, market._lot(inst, code) if inst.desk == "IN" else 1.0)
     if len(book) < 3:
         raise market.NoData("Too few strikes have open interest and a volatility to work out gamma exposure.")
     k100 = spot * spot * 0.01
     strikes = [{"k": k, "c": round(c * g * k100, 2), "p": round(-p * g * k100, 2)} for k, iv, c, p in book for g in [_gamma(spot, k, iv, root)]]
     top, low = max(strikes, key=lambda x: x["c"]), min(strikes, key=lambda x: x["p"])
     put, call = _at_delta(spot, rows, T, "P"), _at_delta(spot, rows, T, "C")
-    return {"sym": inst.sym, "expiry": code, "spot": spot, "data_time": when, "venue": "NSE" if inst.nse else "Delta India" if code.endswith(expiry.DELTA) else "Bybit", "strikes": strikes,
+    return {"sym": inst.sym, "expiry": code, "spot": spot, "data_time": when, "venue": venue, "strikes": strikes,
             "net": round(sum(x["c"] + x["p"] for x in strikes), 2), "flip": _flip(spot, book, root), "call_wall": top["k"] if top["c"] else None, "put_wall": low["k"] if low["p"] else None,
             "skew": {"put": round(put, 2), "call": round(call, 2), "gap": round(put - call, 2)} if put and call else None,
             "smile": [[k, round(iv * 100, 2)] for k, iv, _, _ in book]}
@@ -122,7 +120,7 @@ def term(inst: Instrument) -> dict:
     out = []
     for e in exps:
         try:
-            spot, rows, _ = _quotes(inst, e["code"])
+            spot, rows, *_ = _quotes(inst, e["code"])
         except Exception:  # noqa: BLE001 - one missing expiry leaves a gap, not an error
             continue
         ivs = [v for k in sorted(rows, key=lambda k: abs(k - spot))[:5] for s in "CP" if (v := market._pos((rows[k].get(s) or {}).get("iv")))]

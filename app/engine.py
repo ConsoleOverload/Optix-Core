@@ -7,7 +7,7 @@ The trigger is then checked again under the desk's lock before anything changes.
 
 Nothing fires on doubtful prices: not on stale data, not on model prices standing in for an exchange
 that is down, and for NSE/BSE not outside market hours or on a day the exchange is not updating.
-Gold, and SENSEX without a Groww account, have no option feed at all: their model prices are the
+Gold, and SENSEX without a broker on the server, have no option feed at all: their model prices are the
 prices they trade at here, so those do trigger.
 """
 import json
@@ -15,12 +15,12 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
-from . import costs, db, expiry, ledger, market, portfolio
-from .instruments import Instrument, resolve
-from .providers import groww
+from . import brokers, costs, db, expiry, ledger, market, portfolio
+from .instruments import ALL, Instrument, resolve
 
 log = logging.getLogger("paperdesk.engine")
 
+_INDIAN = {i.sym for i in ALL if i.desk == "IN"}
 MAX_AGE_MS = 15 * 60_000      # an NSE/BSE price older than this during market hours: exchange holiday or halt
 # separate threads per market, so an exchange that hangs does not hold up the other desk
 _pools = {d: ThreadPoolExecutor(max_workers=8, thread_name_prefix=f"engine-{d}") for d in portfolio.DESKS}
@@ -45,7 +45,7 @@ class Prices:
         self._rows: Dict[tuple, Dict[float, dict]] = {}
 
     def usable(self, inst: Instrument, ch: Optional[dict]) -> bool:
-        has_feed = inst.nse or inst.kind == "crypto" or (inst.desk == "IN" and groww.enabled())
+        has_feed = inst.nse or inst.kind == "crypto" or (inst.desk == "IN" and bool(brokers.enabled()))
         if not ch or ch["stale"] or (has_feed and not ch["live"]):
             return False
         if inst.desk == "IN":
@@ -210,7 +210,7 @@ def triggered(desk: str, w: dict, px: Prices) -> bool:
 # ------------------------------------------------------------------ acting on a desk
 def _expires_today(p: dict, now: int) -> bool:
     ist = 19_800_000
-    return bool(now and p.get("expTs")) and (p["expTs"] + ist) // 86_400_000 == (now + ist) // 86_400_000 and expiry.code_to_ts(str(p.get("exp")), "IN") == p["expTs"]
+    return bool(now and p.get("expTs")) and (p["expTs"] + ist) // 86_400_000 == (now + ist) // 86_400_000 and p["u"] in _INDIAN
 
 
 def margin(pos: List[dict], spots: Dict[str, float], perps: Optional[Dict[str, float]] = None, now: int = 0) -> float:

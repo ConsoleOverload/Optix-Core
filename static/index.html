@@ -137,7 +137,8 @@
           <button type="submit" class="btn btn-secondary btn-sm">Load</button>
         </form>
       </div>
-      <div class="tv-box"><div id="tvInner"></div></div>
+      <div class="tv-box" id="tvBox"><div id="tvInner"></div>
+        <button type="button" class="tv-shield" id="tvShield"><span>Click the chart to zoom and move it</span></button></div>
     </section>
 
     <div class="term-grid">
@@ -183,7 +184,7 @@
   <section class="view" id="view-journal" data-view="journal" aria-labelledby="h-journal" hidden></section>
 </main>
 
-<p class="sim-foot">Paper trading simulation. Virtual money only: no real orders are placed and no real money moves. Market data is polled from public feeds and may be delayed.</p>
+<p class="sim-foot">Paper trading simulation. Virtual money only: no real orders are placed and no real money moves. Market data can be delayed; the badge at the top says how old it is.</p>
 
 <nav class="bottomnav" aria-label="Main (compact)">
   <a href="#/terminal" data-route="terminal"><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg>Terminal</a>
