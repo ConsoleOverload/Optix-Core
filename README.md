@@ -10,7 +10,9 @@ The app's screens still use the working name **Paper Desk**. It paper-trades opt
 
 No API keys are needed. For Indian prices without delay, connect your own broker account: [Live Indian prices](#live-indian-prices), free with Upstox.
 
-**New here?** The [complete manual (PDF)](docs/Paper-Desk-Manual.pdf) covers installation from an empty computer, a first trade, and every screen.
+**New here?** The [complete manual (PDF)](docs/Paper-Desk-Manual.pdf) covers installation from an empty computer, updating, a first trade, and every screen.
+
+**Already have it?** See [Updating](#updating).
 
 ## Using it
 
@@ -141,6 +143,16 @@ Keep the default bind address (localhost only). If you expose it on a network:
 - Put it behind HTTPS and set `COOKIE_SECURE=1`.
 - Run a single worker process. Rate limits, desk locks and caches live in that process's memory.
 - Behind a reverse proxy, start uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy address>`, so that rate limits see each visitor's address. Name only a proxy you control: anyone else could fake the address.
+
+### Updating
+
+Your accounts, trades and settings are in the `data` folder and in `.env`. Git leaves both alone, so an update keeps them. Copy `data` somewhere safe first all the same.
+
+1. Stop Paper Desk: close its window, or press Ctrl+C.
+2. In the Optix-Core folder, run `git pull`.
+3. Start it again: `run.bat` on Windows. On a Mac or Linux, install the requirements again and start the server as before.
+
+If you downloaded a ZIP instead ("not a git repository"), download the new ZIP, extract it to a new folder, and copy `data` and `.env` from the old folder into it. If Git says that local changes would be overwritten, run `git stash`, then `git pull` again.
 
 ## Live Indian prices
 
