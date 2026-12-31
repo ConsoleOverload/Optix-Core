@@ -206,7 +206,7 @@ class Estimates(unittest.TestCase):
         self.assertEqual((q["src"]["mark"], q["mark"] > 100), ("model", True))
 
     def test_the_gap_to_the_index_lasts_for_its_day(self):
-        T, px = bs.years_to(self.ts, self.now), {k: {s: q["ltp"] for s, q in row.items()} for k, row in self.quoted(996.0).items()}
+        px = {k: {s: q["ltp"] for s, q in row.items()} for k, row in self.quoted(996.0).items()}
         for t, want in ((self.now, 0.996), (self.now - 86_400_000, 1.0)):
             surface._done.clear()
             with mock.patch.object(surface, "_candidates", return_value=[(t, "x", self.S, px)]):
