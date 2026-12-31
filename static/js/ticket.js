@@ -6,7 +6,7 @@ import { fetchChain } from './market.js';
 import { getChain, expiryInfo, closedReason, estFill, quote, priceInfo, lotOf, analyzePayoff, probProfit, atmIv, carryOf, margin, RATE, YEAR_MS } from './pricing.js';
 import { orderCheck, placeOptions, placePerp, legQty, nextId } from './trade.js';
 import { payoffChart } from './charts.js';
-import { dialog, toast, bindTabs, setTabState } from './ui.js';
+import { announce, dialog, toast, bindTabs, setTabState } from './ui.js';
 import { orderFee, costsOn } from './costs.js';
 import { $, esc, icon, money, px, num, qty, strike, cpLabel, contract, shortDate, DESKS, tone, pct, countdown, clamp, motion, expiryLong } from './util.js';
 
@@ -30,6 +30,8 @@ const PRESETS = [
   ['Big move', [['long_straddle', 'Long straddle', 'Buy ATM call and put: profits from a large move either way'],
     ['long_strangle', 'Long strangle', 'Buy OTM call and put: cheaper, needs a larger move']]],
 ];
+/** [id, name] of every strategy, for the box at the top. */
+export const presetList = () => PRESETS.flatMap(([, l]) => l.map(([id, label]) => [id, label]));
 const PRESET_LEGS = {
   buy_call: [[0, 'C', 1]], buy_put: [[0, 'P', 1]],
   bull_call: [[0, 'C', 1], [2, 'C', -1]], bear_put: [[0, 'P', 1], [-2, 'P', -1]],
@@ -146,13 +148,13 @@ function setMode(m) {
 }
 
 // ------------------------------------------------------------------ legs
-export function addLeg(K, c, s) {
+export function addLeg(K, c, s, lots = 0) {
   const e = expiryInfo(S.und, S.active[S.und]);
   if (!e || e.ts <= serverNow()) { toast('This expiry has closed and no longer accepts orders.', { kind: 'warn' }); return; }
   if (mode !== 'options') setMode('options');
   const ex = S.basket.find(l => l.K === K && l.c === c && l.exp === e.code);
-  if (ex) ex.s = s;
-  else S.basket.push({ id: nextId(), u: S.und, K, c, s, lots: 1, exp: e.code, expLabel: e.label, expTs: e.ts });
+  if (ex) Object.assign(ex, { s }, lots && { lots, limit: null });
+  else S.basket.push({ id: nextId(), u: S.und, K, c, s, lots: lots || 1, exp: e.code, expLabel: e.label, expTs: e.ts });
   basketChanged();
 }
 
@@ -570,7 +572,7 @@ async function submit(btn) {
       const { n, lev, type, limit } = perpInputs();
       const r = await placePerp({ u: S.und, side: perpSide, contracts: n, lev, type, limit, sl: parseFloat($('#pfSl').value) || null, tp: parseFloat($('#pfTp').value) || null });
       if (r.ok) { $('#pfSl').value = ''; $('#pfTp').value = ''; }
-      toast(r.message, { kind: r.ok ? 'success' : 'warn' });
+      (r.ok ? announce : toast)(r.message, { kind: r.ok ? 'success' : 'warn' });
       return;
     }
     const legs = S.basket.slice(), type = orderType, pop = lastAnalysis ? popOf(legs, lastAnalysis, curDesk()) : null;
@@ -578,7 +580,7 @@ async function submit(btn) {
     const [sl, tp] = legs.length === 1 ? [$('#tkSl'), $('#tkTp')].map(x => parseFloat(x && x.value) || null) : [null, null];
     const r = await placeOptions(legs.length === 1 ? [{ ...legs[0], sl, tp }] : legs, { type, pop });
     if (r.ok) { S.basket = []; for (const id of ['#tkSl', '#tkTp']) if ($(id)) $(id).value = ''; basketChanged(); }
-    toast(r.message, { kind: r.ok ? 'success' : 'warn' });
+    (r.ok ? announce : toast)(r.message, { kind: r.ok ? 'success' : 'warn' });
   } finally {
     submitting = false;
     setTimeout(() => updateTicket(), 300);

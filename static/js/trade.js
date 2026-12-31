@@ -5,7 +5,7 @@ import { serverNow } from './api.js';
 import { estFill, margin, lotOf } from './pricing.js';
 import { orderFee } from './costs.js';
 import { act, review } from './persist.js';
-import { toast, sound } from './ui.js';
+import { announce, toast, sound } from './ui.js';
 
 let ids = 0;
 /** Ids for legs in the ticket. Orders and positions get theirs from the server. */
@@ -54,13 +54,13 @@ export async function exitPositions(dk, list, lots = null) {
   if (!r.ok) { toast(r.message, { kind: 'warn' }); return false; }
   sound(r.d.pl >= 0 ? 'gain' : 'loss');
   const [id, t1] = r.d.closed[0] || [], j = S.pf[dk].journal.find(x => x.id === id && x.t1 === t1);
-  toast(r.message, { kind: 'success', timeout: 8000, action: j ? { label: 'Review', fn: () => review(dk, j) } : null });
+  announce(r.message, { kind: 'success', timeout: 8000, action: j ? { label: 'Review', fn: () => review(dk, j) } : null });
   return true;
 }
 
 export async function cancelOrders(dk, list) {
   const r = await attempt(() => act('/api/orders/cancel', dk, { ids: list }), 'cancel');
-  toast(r.message, { kind: r.ok ? 'info' : 'warn' });
+  (r.ok ? announce : toast)(r.message, { kind: r.ok ? 'info' : 'warn' });
 }
 
 /** Change stop-loss, target or trailing distance: { sl, tp, trail }, null to remove. Throws if refused. */

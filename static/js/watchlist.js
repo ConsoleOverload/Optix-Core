@@ -7,6 +7,8 @@ import { $, esc, px, pct, tone, setHtml } from './util.js';
 const MAX = 12, last = {};
 let choose = () => {};
 export const watched = () => (getPref('watch', '') || '').split(',').filter(s => S.inst[s]);
+/** What the watchlist shows, for the preview in the bar at the top. */
+export const watchQuotes = () => watched().filter(s => last[s]).map(s => ({ sym: s, spot: last[s].spot, desk: S.inst[s].desk, ch: last[s].prev_close ? (last[s].spot / last[s].prev_close - 1) * 100 : null }));
 export function toggleWatch(sym) {
   const l = watched(), on = !l.includes(sym);
   if (on && l.length >= MAX) return null;

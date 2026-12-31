@@ -2,7 +2,7 @@
 // desk that comes back, `sync` picks up what the server did on its own.
 import { S, emit, getPref, setPref } from './state.js';
 import { api, serverNow } from './api.js';
-import { toast, sound } from './ui.js';
+import { announce, toast, sound } from './ui.js';
 import { notifyAway } from './alerts.js';
 
 const DESK_IDS = ['IN', 'GL'];
@@ -86,6 +86,7 @@ export function requestSettle(force = false) {
 
 // ------------------------------------------------------------------ notices
 const noticeKey = dk => `paperdesk.seen.${S.user ? S.user.id : ''}.${dk}`;
+const ICON = { stop: 'shield', target: 'target', alert: 'bell', settled: 'hourglass' };
 const TONE = { stop: 'warn', target: 'success', filled: 'success', alert: 'warn', settled: 'warn', rejected: 'warn', cancelled: 'info' };
 
 function unseen() {
@@ -97,14 +98,14 @@ function unseen() {
   }
   return out;
 }
-function show({ dk, n }, timeout = 12000) {
+function show({ dk, n }, tell = toast) {
   const j = n.ref != null && n.pl != null ? S.pf[dk].journal.findLast(x => x.id === n.ref) : null;
-  toast(n.text, { kind: TONE[n.kind] || 'info', timeout, action: j ? { label: 'Review', fn: () => review(dk, j) } : null });
+  tell(n.text, { kind: TONE[n.kind] || 'info', icon: ICON[n.kind], timeout: 12000, action: j ? { label: 'Review', fn: () => review(dk, j) } : null });
 }
 /** Announce server events that have not been shown yet. */
 export function tellNew() {
   for (const x of unseen()) {
-    show(x);
+    show(x, announce);
     notifyAway(x.n.text);
     sound(x.n.pl != null ? (x.n.pl > 0 ? 'gain' : 'loss') : x.n.kind === 'cancelled' || x.n.kind === 'rejected' ? 'cancel' : 'order');
   }

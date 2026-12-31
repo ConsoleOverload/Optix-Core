@@ -376,7 +376,7 @@ function activityList(dk) {
   }).join('')}</ul>`;
 }
 
-async function exitAllFlow(dk) {
+export async function exitAllFlow(dk) {
   const list = visiblePositions(dk);
   if (!list.length) return;
   const closed = closedReason(list[0].u);

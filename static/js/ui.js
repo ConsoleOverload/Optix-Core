@@ -1,6 +1,6 @@
 // UI primitives: toasts, modal dialogs (native <dialog>), menus, tabs, popovers and sound cues.
 import { $, esc, icon, uid } from './util.js';
-import { getPref, setPref } from './state.js';
+import { emit, getPref, setPref } from './state.js';
 
 // ------------------------------------------------------------------ toasts
 const TOAST_ICON = { info: 'info', success: 'check', warn: 'alert', error: 'alert' };
@@ -30,6 +30,14 @@ export function toast(text, { kind = 'info', action = null, timeout } = {}) {
   for (const ev of ['pointerenter', 'focusin']) el.addEventListener(ev, () => clearTimeout(timer));      // being read
   for (const ev of ['pointerleave', 'focusout']) el.addEventListener(ev, () => start(3000));
   start(timeout ?? (kind === 'warn' || kind === 'error' ? 9000 : 4500));
+}
+
+/** Something that happened on the desk. The bar at the top shows it if there is room for all of it (bar.js);
+ *  otherwise, or when there is something to press, it is a toast as well. */
+export function announce(text, opts = {}) {
+  const e = { text, kind: opts.kind || 'info', icon: opts.icon || TOAST_ICON[opts.kind] || 'info', taken: false };
+  emit('news', e);
+  if (!e.taken || opts.action) toast(text, opts);
 }
 
 // ------------------------------------------------------------------ dialogs
@@ -103,7 +111,7 @@ export const confirmDialog = opts => dialog(opts);
 
 // ------------------------------------------------------------------ menus (role=menu, arrow keys)
 export function bindMenu(button, menu, { onOpen } = {}) {
-  const items = () => Array.from(menu.querySelectorAll('[role="menuitem"]:not([hidden])')).filter(b => b.offsetParent !== null);
+  const items = () => Array.from(menu.querySelectorAll('[role^="menuitem"]:not([hidden])')).filter(b => b.offsetParent !== null);
   const close = (refocus = false) => {
     if (menu.hidden) return;
     menu.hidden = true; button.setAttribute('aria-expanded', 'false');
@@ -128,7 +136,7 @@ export function bindMenu(button, menu, { onOpen } = {}) {
     else if (e.key === 'Escape') { e.preventDefault(); close(true); }
     else if (e.key === 'Tab') close(false);
   });
-  menu.addEventListener('click', e => { if (e.target.closest('[role="menuitem"]')) close(false); });
+  menu.addEventListener('click', e => { if (e.target.closest('[role="menuitem"]')) close(false); });      // a choice (menuitemradio) leaves it open
   document.addEventListener('pointerdown', e => {
     if (!menu.hidden && !menu.contains(e.target) && !button.contains(e.target)) close(false);
   });
@@ -136,21 +144,28 @@ export function bindMenu(button, menu, { onOpen } = {}) {
 }
 
 // ------------------------------------------------------------------ popover (non-modal)
+/** button: one, or several that open the same popover. */
 export function bindPopover(button, pop, { onOpen } = {}) {
+  const buttons = [].concat(button);
+  let by = buttons[0];
+  const mark = on => buttons.forEach(b => b.setAttribute('aria-expanded', String(on)));
   const close = (refocus = false) => {
     if (pop.hidden) return;
-    pop.hidden = true; button.setAttribute('aria-expanded', 'false');
-    if (refocus) button.focus();
+    pop.hidden = true; mark(false);
+    if (refocus) by.focus();
   };
-  button.addEventListener('click', () => {
-    if (!pop.hidden) return close();
-    if (onOpen) onOpen();
-    pop.hidden = false; button.setAttribute('aria-expanded', 'true');
+  buttons.forEach(b => {
+    b.addEventListener('click', () => {
+      if (!pop.hidden) return close();
+      by = b;
+      if (onOpen) onOpen();
+      pop.hidden = false; mark(true);
+    });
+    b.addEventListener('keydown', e => { if (e.key === 'Escape') close(false); });
   });
   pop.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); close(true); } });
-  button.addEventListener('keydown', e => { if (e.key === 'Escape') close(false); });
   document.addEventListener('pointerdown', e => {
-    if (!pop.hidden && !pop.contains(e.target) && !button.contains(e.target)) close(false);
+    if (!pop.hidden && !pop.contains(e.target) && !buttons.some(b => b.contains(e.target))) close(false);
   });
   return { close, isOpen: () => !pop.hidden };
 }

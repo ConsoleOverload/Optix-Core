@@ -396,3 +396,109 @@ test('options on shares stop a quarter of an hour later since December 2026', as
   const { cutoff } = await import('../static/js/util.js');
   assert.deepEqual([cutoff('2026-12-29', 'IN', 'NIFTY'), cutoff('2026-12-29', 'IN', 'TCS'), cutoff('2026-11-23', 'IN', 'TCS')], ['15:30 IST', '15:45 IST', '15:30 IST']);
 });
+
+// ------------------------------------------------------------------ the bar at the top
+const typed = async (text, o = {}) => (await import('../static/js/command.js')).parseTrade(text, {
+  cur: 'NIFTY', find: x => ['NIFTY', 'BANKNIFTY', 'SOL', 'M&M', 'MARUTI', 'ITC'].includes(x), spot: u => ({ NIFTY: 25310, BANKNIFTY: 57800, SOL: 57, ITC: 402 })[u] ?? null,
+  expiries: () => [{ code: '2027-01-05' }, { code: '2027-01-12' }], ...o });
+const brief = t => t && [t.s, t.u, t.K, t.c, t.lots];
+
+test('a typed trade is read in any order', async () => {
+  const want = [-1, 'NIFTY', 25300, 'C', 2];
+  for (const text of ['sell 25300 ce 2', 'SELL 25300CE x2', 's 25300 c 2', 'sell 2 25300 ce', 'sell 2 lots nifty 25,300 call', 'short nifty 25300ce 2 lots', '2x 25300 ce sell', 'write 2 lot 25300 calls']) assert.deepEqual(brief(await typed(text)), want, text);
+  assert.deepEqual(brief(await typed('buy banknifty 57800 pe')), [1, 'BANKNIFTY', 57800, 'P', 1]);
+  assert.deepEqual(brief(await typed('buy sol 57.5 put 10')), [1, 'SOL', 57.5, 'P', 10]);
+  assert.deepEqual(brief(await typed('buy itc 400 ce 300')), [1, 'ITC', 400, 'C', 300]);      // of two numbers, the strike is the one near the price
+  const atm = await typed('sell atm pe 3');
+  assert.deepEqual([atm.atm, atm.K, atm.lots, atm.c], [true, null, 3, 'P']);
+  assert.equal((await typed('buy 25300 ce 99999')).lots, 1000);
+});
+
+test('a typed expiry is matched to the listed ones, never taken for lots', async () => {
+  const a = await typed('sell 25300 ce 12 jan'), b = await typed('sell 25300 ce jan 5 2'), c = await typed('sell 25300 ce 19 jan');
+  assert.deepEqual([a.exp, a.lots, a.day], ['2027-01-12', 1, null]);
+  assert.deepEqual([b.exp, b.lots], ['2027-01-05', 2]);
+  assert.deepEqual([c.exp, c.day, c.lots], [null, '19 Jan', 1]);
+});
+
+test('searches are not taken for trades', async () => {
+  for (const text of ['', 's', 'b', 'p', 'sol', 'reliance', 'tata 500', 'iron condor', 'short straddle', 'maruti', 'm&m', '500', 'risk', 'call']) assert.equal(await typed(text), null, text);
+  assert.equal((await typed('buy')).more, true);
+  const off = await typed('sell banknifty 25300 ce 2');      // a NIFTY strike: said so, not taken for lots or for a strike
+  assert.deepEqual([off.far, off.K, off.lots, off.more], [25300, null, 2, true]);
+  assert.equal((await typed('sell banknifty')).u, 'BANKNIFTY');
+});
+
+test('what was left out is offered as choices', async () => {
+  const { tradeChoices } = await import('../static/js/command.js');
+  const all = async text => tradeChoices(await typed(text)).map(t => t.s + t.c);
+  assert.deepEqual(await all('25300'), ['1C', '1P', '-1C', '-1P']);
+  assert.deepEqual(await all('sell 25300'), ['-1C', '-1P']);
+  assert.deepEqual(await all('25300 pe'), ['1P', '-1P']);
+  assert.deepEqual(await all('sell'), []);
+});
+
+test('an unlisted strike moves to the nearest one, a far one is refused', async () => {
+  const { pickStrike } = await import('../static/js/command.js'), ks = [25200, 25250, 25300];
+  assert.deepEqual(pickStrike(ks, 25250), { K: 25250, exact: true });
+  assert.deepEqual(pickStrike(ks, 25290), { K: 25300, exact: false });
+  for (const K of [25100, 26000]) assert.equal(pickStrike(ks, K), null);
+  assert.equal(pickStrike([], 1), null);
+});
+
+test('actions are found by the start of any of their words', async () => {
+  const { matchesAction } = await import('../static/js/command.js'), a = { label: 'Risk rules', words: 'daily loss limit' };
+  for (const q of ['ris', 'rules', 'loss', 'limit daily']) assert.ok(matchesAction(a, q), q);
+  assert.ok(!matchesAction(a, 'isk') && !matchesAction(a, 'risk sell'));
+});
+
+test('the line shows how much of the trading day has passed', async () => {
+  const { dayLine } = await import('../static/js/bar.js'), t = h => Date.parse(`2026-12-31T${h}:00+05:30`), near4 = (a, b) => assert.ok(Math.abs(a - b) < 1e-4, `${a} vs ${b}`);
+  const IN = (h, state, next, data = t(h)) => dayLine({ desk: 'IN', now: t(h), session: { state, next_ts: next }, dataTime: data }).at;
+  near4(IN('12:30', 'open', t('15:45')), 0.5);
+  assert.equal(IN('09:15', 'open', t('15:45')), 0);
+  assert.equal(IN('20:30', 'closed', t('09:15') + 864e5, t('15:45')), 1);      // over
+  assert.equal(IN('09:05', 'pre_open', t('09:15')), 0);
+  assert.equal(IN('08:00', 'closed', t('09:15'), t('15:45') - 864e5), 0);      // not yet
+  assert.equal(IN('12:00', 'closed', t('09:15') + 864e5, t('15:45') - 864e5), 0);      // a holiday
+  near4(dayLine({ desk: 'GL', now: Date.parse('2026-12-31T06:00:00Z') }).at, 0.25);
+  near4(dayLine({ desk: 'IN', now: 150, replay: { start: 100, end: 300 } }).at, 0.25);
+});
+
+test('today counts trades closed today and open positions, like the server\'s daily limit', async () => {
+  const { todayResult, dayStart } = await import('../static/js/pricing.js'), { limitUsed, dayMarks } = await import('../static/js/bar.js'), { serverNow } = await import('../static/js/api.js');
+  const before = [S.pf, S.inst], from = dayStart('IN'), now = serverNow();
+  assert.equal(new Date(from + 19800000).getUTCHours(), 0);
+  assert.ok(now >= from && now - from < 864e5);
+  const j = (t1, pl, o = {}) => ({ id: t1, u: 'NIFTY', K: 25000, c: 'C', q: 65, t0: from - 1, t1, pl, ...o });
+  S.pf = { ...S.pf, IN: desk({ journal: [j(from - 5, 900), j(from + 5, -400), j(from + 9, 100)], limits: { day: 1000 } }) };
+  assert.deepEqual(todayResult('IN'), { closed: -300, open: 0, total: -300, known: true });
+  near(limitUsed('IN'), 0.3);
+  S.pf.IN.journal = [...S.pf.IN.journal, j(from + 12, -5000)];
+  assert.equal(limitUsed('IN'), 1);
+  S.pf.IN.limits = {};
+  assert.equal(limitUsed('IN'), null);
+  assert.deepEqual(dayMarks({ pos: [{ u: 'NIFTY', K: 25300, c: 'P', q: -65, t: from + 60000 }], journal: [j(from + 120000, 1)] }, from).map(m => m[1]), ['Sold NIFTY 25300 PE', 'Sold NIFTY 25000 CE']);
+  [S.pf, S.inst] = before;
+});
+
+test('news goes to the bar if it fits, and stays a toast otherwise', async () => {
+  const { announce } = await import('../static/js/ui.js'), { on } = await import('../static/js/state.js'), seen = [];
+  const real = document.querySelector;
+  let toasts = 0;
+  document.querySelector = s => { if (s === '#toasts') toasts++; return null; };
+  on('news', e => { seen.push(e.text); if (e.text.length < 20) e.taken = true; });
+  announce('Sold NIFTY 25300 CE');
+  assert.equal(toasts, 0);
+  announce('Closed', { action: { label: 'Review', fn() {} } });      // something to press: both
+  announce('A long message that the bar has no room for');
+  assert.deepEqual([toasts, seen.length], [2, 3]);
+  document.querySelector = real;
+});
+
+test('page links keep their names when only the icons show', () => {
+  const css = readFileSync(new URL('../static/app.css', import.meta.url), 'utf8'), html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.mainnav[^{]*span\s*\{\s*display:\s*none/);
+  const nav = html.slice(html.indexOf('id="mainnav"'), html.indexOf('</nav>'));
+  assert.deepEqual([...nav.matchAll(/<span>(\w+)<\/span><\/a>/g)].map(m => m[1]), ['Terminal', 'Portfolio', 'Analytics', 'Journal']);
+});

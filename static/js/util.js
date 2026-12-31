@@ -148,8 +148,14 @@ export const toCsv = rows => {
 export const icon = (name, cls = '') =>
   `<svg class="ic ${cls}" aria-hidden="true" focusable="false"><use href="#i-${name}"></use></svg>`;
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-/** Scroll behaviour that respects the reduced-motion setting. */
-export const motion = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+/** Whether to keep still: the Animation setting (account menu), or what the device asks for. */
+export const deviceCalm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const calm = () => { const m = document.documentElement.getAttribute('data-motion'); return m ? m === 'less' : deviceCalm(); };
+/** Scroll behaviour that respects it. */
+export const motion = () => (calm() ? 'auto' : 'smooth');
+/** Write text or an attribute only when it differs: the bar at the top is refreshed every second. */
+export const setText = (el, t) => { if (el && el.textContent !== t) el.textContent = t; };
+export const setAttr = (el, k, v) => { if (el && el.getAttribute(k) !== v) el.setAttribute(k, v); };
 /** Set HTML only when it differs, and not while the reader has text selected in it. */
 export function setHtml(el, html) {
   if (!el || el._html === html) return false;

@@ -16,7 +16,7 @@ No API keys are needed. For Indian prices without delay, connect your own broker
 
 The app has four views, reached from the top bar (or the bottom bar on a phone):
 
-- **Terminal:** pick an instrument (press `/` to search all of them), choose an expiry, read the option chain, and build an order.
+- **Terminal:** pick an instrument (press `/`), choose an expiry, read the option chain, and build an order.
   - Select **B**/**S**, or a bid/ask price, to add a leg; or start from a strategy preset grouped by market view.
   - Strikes you are buying or selling are coloured in the chain, green and red, with a **BUY** or **SELL** tag and the number of lots. What you hold is outlined, a waiting order is dotted, and strikes outside the window are added to it.
   - Filter the presets by **Buying** or **Selling** strategies. The ticket's **Expiry** selector moves the whole strategy to another expiry.
@@ -45,6 +45,14 @@ The app has four views, reached from the top bar (or the bottom bar on a phone):
 - **Journal:** every closed, stopped, targeted or expiry-settled trade. **Review** explains one trade in plain words. You can search, filter, sort, add notes, and export the filtered rows to Excel.
 
 **Risk rules** (account menu) are your own limits: the most to lose on one trade and in one day, orders a day, and a pause after a losing trade. The server refuses new trades that break them, never exits. **Lock** them and they can be tightened at once but loosened only from tomorrow; clearing the journal or resetting the desk is refused meanwhile.
+
+**The bar at the top** stays with you on every page:
+- **The box** (`/` or Ctrl K) finds instruments, pages, strategies and settings, and reads trades. `sell 25300 ce 2`, `buy banknifty atm pe` or `25300 ce 12 jan` go into the ticket for you to check; nothing is placed. An unlisted strike moves to the nearest one, and says so.
+- The box shows the price whenever the page does not, and fills, stops, targets and alerts as they happen.
+- **The line** under the bar is the trading day, with a dot for each trade. For crypto and gold it is the day in UTC. In the Time Machine it is the session, and you can drag it.
+- **Today's result** counts trades closed today and open positions. The ring beside it fills as you use up the daily loss limit from your risk rules.
+- Point at a page name for a preview of that page.
+- **Animation** (account menu) is Auto, Full or Less. Auto does what the device asks for: if Windows has animation effects switched off, choose Full to see them here.
 
 INR (NSE/BSE) and USD (crypto and gold) are separate desks with separate cash. They are never converted or added together.
 
@@ -318,11 +326,12 @@ static/index.html       app shell (top bar, views, icon sprite)
 static/app.css          design tokens (light and dark), components, responsive layout
 static/js/              native ES modules, no build step:
   theme.js login.js     saved theme before first paint; the sign-in screen
-  main.js               boot, routing, top bar, timers
+  main.js               boot, routing, menus and settings, timers
+  bar.js picker.js command.js   the bar at the top, its box, and reading what was typed into it
   state.js api.js       shared state and preferences, JSON client and server clock
   market.js pricing.js  polling and feed status; marks, Greeks, margin, payoff maths
   persist.js trade.js   commands to the server and keeping in step with it; orders and exits
-  terminal.js chain.js oi.js ticket.js positions.js picker.js   the Terminal view
+  terminal.js chain.js oi.js ticket.js positions.js   the Terminal view
   costs.js coach.js alerts.js   charges, the trade coach, the Alerts tab
   account.js manage.js watchlist.js   the Account page, "More…" on a position, the watchlist
   portfolio.js analytics.js journal.js charts.js          other views and the SVG charts

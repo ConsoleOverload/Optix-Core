@@ -169,6 +169,22 @@ export function deskMetrics(dk) {
   };
 }
 
+/** When the day of a desk began: midnight in India or UTC, as on the server (app/desk.py). */
+export function dayStart(dk, now = serverNow()) {
+  const off = dk === 'IN' ? 19800000 : 0;
+  return Math.floor((now + off) / 864e5) * 864e5 - off;
+}
+const closedSums = new WeakMap();
+/** Today's result: trades closed today plus open positions. The daily loss limit goes by the same sum. */
+export function todayResult(dk) {
+  const s = S.pf[dk], m = deskMetrics(dk);
+  if (!m) return null;
+  const from = dayStart(dk);
+  let c = closedSums.get(s.journal);
+  if (!c || c.from !== from) closedSums.set(s.journal, c = { from, sum: s.journal.reduce((a, j) => (j.t1 >= from ? a + (j.pl || 0) : a), 0) });
+  return { closed: c.sum, open: m.upl, total: c.sum + m.upl, known: m.known };
+}
+
 /**
  * Payoff of a set of legs on one underlying.
  * legs: [{c, K, q (signed units), e (entry price), expTs, iv, carry (see carryOf)}] ; perps: {c:'F', q, e}

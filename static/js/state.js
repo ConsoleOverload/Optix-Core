@@ -25,7 +25,7 @@ export const S = {
 };
 
 const KEYS = {
-  theme: 'paperdesk.theme', und: 'paperdesk.und', greeks: 'paperdesk.greeks', chart: 'paperdesk.chart',
+  theme: 'paperdesk.theme', motion: 'paperdesk.motion', motionNote: 'paperdesk.motionNote', und: 'paperdesk.und', greeks: 'paperdesk.greeks', chart: 'paperdesk.chart',
   sound: 'paperdesk.sound', nside: 'paperdesk.nside', recent: 'paperdesk.recent', lev: 'paperdesk.lev',
   chainOi: 'paperdesk.chainOi', chainPanel: 'paperdesk.chainPanel', oiShow: 'paperdesk.oiShow',
   costsNote: 'paperdesk.costsNote', watch: 'paperdesk.watch', presetSide: 'paperdesk.presetSide', lastIN: 'paperdesk.lastIN', lastGL: 'paperdesk.lastGL',

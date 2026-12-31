@@ -1,17 +1,18 @@
-// Boot, routing, top bar (feed status, wallet, save state, theme, sound, account) and timers.
+// Boot, routing, the menus of the top bar (feed, funds, account), settings and timers. What moves in the bar is in bar.js.
 import { S, on, getPref, setPref, curDesk, emit } from './state.js';
 import { api, serverNow } from './api.js';
-import { deskMetrics, margin } from './pricing.js';
+import { deskMetrics, todayResult } from './pricing.js';
 import { pollActive, pollAux, warm, pollingPaused, feedStatus, loadHealth, pace, POLL_AUX_MS } from './market.js';
 import { adopt, sync, showUnseenNotices } from './persist.js';
 import { setDesk } from './trade.js';
 import { initWatchlist, renderWatchlist } from './watchlist.js';
-import { initPicker, setPickerLabel } from './picker.js';
-import { initTerminal, selectInstrument, renderTerminal, onChainData, tickTerminal, renderWorkspace, updateChart } from './terminal.js';
-import { updateTicket } from './ticket.js';
+import { initPicker, openPicker, preparePicker, setPickerLabel } from './picker.js';
+import { initBar, drawBar, pageChanged, morph, limitUsed } from './bar.js';
+import { initTerminal, selectInstrument, renderTerminal, onChainData, tickTerminal, renderWorkspace, updateChart, exitAllFlow } from './terminal.js';
+import { updateTicket, loadPreset, presetList } from './ticket.js';
 import { renderNotices, renderChain } from './chain.js';
 import { bindMenu, bindPopover, dialog, toast, setSound, soundEnabled, unlockAudio } from './ui.js';
-import { $, $$, esc, icon, money, timeIn, ago, DESKS, expiryLong, setHtml } from './util.js';
+import { $, $$, esc, icon, money, timeIn, ago, tone, DESKS, expiryLong, setHtml, setText, setAttr, deviceCalm } from './util.js';
 
 const TITLES = { terminal: 'Terminal', portfolio: 'Portfolio', analytics: 'Analytics', journal: 'Journal', account: 'Account' };
 // every view but the terminal is a module of its own, loaded when it is first opened (or when the page is idle)
@@ -35,52 +36,70 @@ let firstRoute = true;
 async function route() {
   const r = (location.hash.match(/^#\/(\w+)/) || [])[1];
   const view = TITLES[r] ? r : 'terminal';
-  const changed = view !== S.view;
-  S.view = view;
-  $$('.view').forEach(v => { v.hidden = v.dataset.view !== view; });
-  $$('[data-route]').forEach(a => { if (a.dataset.route === view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
-  document.title = `${TITLES[view]} · Paper Desk`;
-  if (view !== 'terminal' && !S.viewDesk) S.viewDesk = curDesk();
-  const first = firstRoute;
+  const changed = view !== S.view, first = firstRoute;
   firstRoute = false;
-  if (view === 'terminal') { renderWorkspace(); updateTicket(); }
-  else await openView(view);
-  if (!first && changed && S.view === view) {
-    const h = document.querySelector(`#view-${view} h1`);
-    if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
-    window.scrollTo({ top: 0 });
-  }
+  const settle = () => {
+    if (!first && changed && S.view === view) {
+      const h = document.querySelector(`#view-${view} h1`);
+      if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
+      window.scrollTo({ top: 0 });
+    }
+    pageChanged();
+  };
+  const show = () => {
+    S.view = view;
+    $$('.view').forEach(v => { v.hidden = v.dataset.view !== view; });
+    $$('[data-route]').forEach(a => { if (a.dataset.route === view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+    document.title = `${TITLES[view]} · Paper Desk`;
+    if (view !== 'terminal' && !S.viewDesk) S.viewDesk = curDesk();
+    if (view === 'terminal') { renderWorkspace(); updateTicket(); settle(); }
+    else if (loaded[view]) { loaded[view].render(); settle(); }
+    else { pageChanged(); return openView(view).then(settle); }      // opened before it was loaded: no transition, it may take a while
+  };
+  if (!first && changed && (view === 'terminal' || loaded[view])) morph(show);
+  else await show();
 }
 
 // ------------------------------------------------------------------ top bar
 function applyTheme(t) {
   document.documentElement.setAttribute('data-theme', t);
   const next = t === 'dark' ? 'light' : 'dark';
-  $('#themeBtn').innerHTML = `${icon(t === 'dark' ? 'sun' : 'moon')}<span class="sr-only">Switch to ${next} theme</span>`;
+  setText($('#themeLabel'), `Switch to ${next} theme`);
   $('#themeBtn').title = `Switch to ${next} theme`;
 }
 function toggleTheme() {
   const t = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
   setPref('theme', t);
-  applyTheme(t);
-  updateChart(true);
-  if (S.view === 'portfolio' || S.view === 'analytics') tellView('render');      // their charts take colours from the theme
-  updateTicket();
+  morph(() => {
+    applyTheme(t);
+    updateChart(true);
+    if (S.view === 'portfolio' || S.view === 'analytics') tellView('render');      // their charts take colours from the theme
+    updateTicket();
+  });
 }
 function renderSound() {
   const onNow = soundEnabled();
   const b = $('#soundBtn');
   b.setAttribute('aria-pressed', String(onNow));
-  b.innerHTML = `${icon(onNow ? 'sound' : 'mute')}<span class="sr-only">Sound alerts</span>`;
   b.title = onNow ? 'Sound alerts on' : 'Sound alerts off';
 }
 
+function toggleSound() { setSound(!soundEnabled()); renderSound(); }
+
+/** Animation: as the device asks (the default), always, or as little as possible. */
+const motionPref = () => { const m = getPref('motion'); return m === 'full' || m === 'less' ? m : 'auto'; };
+function setMotion(m) {
+  setPref('motion', m);
+  if (m === 'auto') document.documentElement.removeAttribute('data-motion'); else document.documentElement.setAttribute('data-motion', m);
+  $$('#acctMenu [data-motion]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.motion === m)));
+}
+
 function updateFeedPill() {
-  const st = feedStatus(S.und), ch = st.ch;
-  $('#feedDot').className = 'dot ' + st.state;
-  $('#feedLabel').textContent = st.label;
-  $('#feedAge').textContent = ch ? ago(serverNow() - (ch.data_time || ch.server_time)) : '';
-  $('#feedBtn').setAttribute('aria-label', `Market data: ${st.label}${ch ? ', ' + ago(serverNow() - (ch.data_time || ch.server_time)) : ''}. Show source details.`);
+  const st = feedStatus(S.und), ch = st.ch, age = ch ? ago(serverNow() - (ch.data_time || ch.server_time)) : '';
+  setAttr($('#feedDot'), 'class', 'dot ' + st.state);
+  setText($('#feedLabel'), st.label);
+  setText($('#feedAge'), age);
+  setAttr($('#feedBtn'), 'aria-label', `Market data: ${st.label}${age ? ', ' + age : ''}. Show source details.`);
 }
 
 function renderFeedPop() {
@@ -118,36 +137,35 @@ function sourceNote() {
   return `Indian prices come from public feeds: NSE's website, Yahoo Finance, Upstox's open price history and the daily files of NSE and BSE.${x.sign_in ? ' Zerodha is set up on this server but not signed in today.' : ''} ${rest}`;
 }
 
-function updateWallet() {
-  const dk = curDesk(), m = deskMetrics(dk);
-  setHtml($('#wallet'), m ? `<small>${S.replay ? 'Practice' : DESKS[dk].name} · available</small><b class="num">${money(m.available, dk)}</b>` : '');
-  $('#wallet').title = m ? `Show the breakdown. Buying power on the ${DESKS[dk].name}: cash ${money(m.cash, dk)} less estimated margin ${money(margin(S.pf[dk].pos), dk)}` : '';
-}
-
 let savedAt = 0;
 function renderSaveState({ state }) {
   const el = $('#saveState');
-  if (state === 'saving') { el.innerHTML = '<span class="txt">Saving…</span>'; el.title = ''; return; }
+  if (!el.childElementCount) el.innerHTML = '<svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path pathLength="1" d="M5 12.5l4.5 4.5L19 7"/></svg><span class="txt"></span>';
+  el.classList.toggle('saving', state === 'saving');      // the tick draws itself when it goes
+  setText(el.querySelector('.txt'), state === 'saving' ? 'Saving…' : 'Saved');
+  if (state === 'saving') { el.title = ''; return; }
   savedAt = Date.now();
-  el.innerHTML = `${icon('check', 'ic-sm')}<span class="txt">Saved</span>`;
   el.title = `Everything is saved to your account (${new Date(savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
 }
 
 function renderAccount() {
   const u = S.user, initials = (u.display_name || u.username).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
   $('#acctAvatar').textContent = initials;
-  $('#acctName').textContent = u.display_name;
   $('#acctBtn').setAttribute('aria-label', `Account menu for ${u.display_name}${u.is_guest ? ' (demo)' : ''}`);
+  const mo = motionPref(), rad = (v, l) => `<button type="button" role="menuitemradio" data-motion="${v}" aria-checked="${v === mo}">${l}</button>`;
   $('#acctMenu').innerHTML = `
     <div class="menu-head"><b>${esc(u.display_name)}</b><span>${esc(u.username)}${u.is_guest ? ' · <span class="badge brass">Demo</span>' : ''}</span></div>
     ${u.is_guest ? `<button type="button" role="menuitem" data-act="upgrade">${icon('save')}Save demo as an account…</button>` : ''}
     <button type="button" role="menuitem" data-act="account">${icon('user')}Account and security</button>
     <button type="button" role="menuitem" data-act="rules">${icon('shield')}Risk rules…</button>
     <button type="button" role="menuitem" data-act="capital">${icon('wallet')}Starting capital…</button>
-    <button type="button" role="menuitem" data-act="theme" class="phone-only">${icon('moon')}Switch light or dark</button>
-    <button type="button" role="menuitem" data-act="sound" class="phone-only">${icon('sound')}Sound on or off</button>
+    <button type="button" role="menuitem" data-act="theme" class="bar-only">${icon('moon')}Switch light or dark</button>
+    <button type="button" role="menuitem" data-act="sound" class="bar-only">${icon('sound')}Sound on or off</button>
     <button type="button" role="menuitem" data-act="costs">${icon('sliders')}Trading charges…</button>
     <button type="button" role="menuitem" data-act="reset" class="danger">${icon('reset')}Reset a desk…</button>
+    <div class="sep" role="separator"></div>
+    <div class="menu-set" role="group" aria-label="Animation"><span aria-hidden="true">Animation</span><div class="seg">${rad('auto', 'Auto')}${rad('full', 'Full')}${rad('less', 'Less')}</div>
+      ${deviceCalm() ? '<small>This device asks for less motion, so Auto keeps still.</small>' : ''}</div>
     <div class="sep" role="separator"></div>
     <button type="button" role="menuitem" data-act="keys">${icon('info')}Keyboard shortcuts</button>
     <button type="button" role="menuitem" data-act="logout">${icon('logout')}Sign out</button>`;
@@ -168,7 +186,7 @@ async function accountAction(act) {
   else if (act === 'capital') capitalFlow();
   else if (act === 'costs') costsFlow();
   else if (act === 'theme') toggleTheme();
-  else if (act === 'sound') { setSound(!soundEnabled()); renderSound(); toast(soundEnabled() ? 'Sounds are on.' : 'Sounds are off.', { kind: 'info', timeout: 2500 }); }
+  else if (act === 'sound') { toggleSound(); toast(soundEnabled() ? 'Sounds are on.' : 'Sounds are off.', { kind: 'info', timeout: 2500 }); }
   else if (act === 'reset') resetFlow();
 }
 
@@ -272,7 +290,7 @@ function rulesFlow() {
 
 function keysHelp() {
   const k = (keys, what) => `<dt>${keys.map(x => `<span class="kbd">${x}</span>`).join(' ')}</dt><dd>${what}</dd>`;
-  dialog({ title: 'Keyboard shortcuts', cancel: '', confirm: 'Close', body: `<dl class="kv">${k(['/'], 'Search instruments (also Ctrl K)')}${k(['1', '2', '3', '4'], 'Terminal, Portfolio, Analytics, Journal')}
+  dialog({ title: 'Keyboard shortcuts', cancel: '', confirm: 'Close', body: `<dl class="kv">${k(['/'], 'Search, or type a trade such as “sell 25300 ce 2” (also Ctrl K)')}${k(['1', '2', '3', '4'], 'Terminal, Portfolio, Analytics, Journal')}
     ${k(['A'], 'New alert')}${k(['D'], 'Switch between the INR and USD desks')}${k(['?'], 'This list')}${k(['←', '→'], 'Read a chart, or move between tabs and expiries')}${k(['Esc'], 'Close a menu or dialog')}</dl>` });
 }
 function shortcuts(e) {
@@ -284,11 +302,38 @@ function shortcuts(e) {
   else if (S.view === 'terminal' && e.key.toLowerCase() === 'd') $('#mDesk').click();
 }
 
+/** What the box at the top can do besides opening instruments. */
+async function strategy(id) {
+  if (S.view !== 'terminal') location.hash = '#/terminal';
+  try { await warm(S.und, S.active[S.und]); } catch { /* loadPreset says that the chain is not there */ }
+  loadPreset(id);
+}
+function commands() {
+  const page = (id, n) => ({ icon: id, label: `Go to ${TITLES[id]}`, hint: String(n), words: 'open page', run: () => { location.hash = '#/' + id; } });
+  const onTerminal = fn => () => { if (S.view !== 'terminal') location.hash = '#/terminal'; setTimeout(fn, 60); };
+  const live = !S.replay, dk = curDesk(), other = DESKS[dk === 'IN' ? 'GL' : 'IN'], held = S.pf[dk].pos.length;
+  const act = (id, label, ic, words = '') => ({ icon: ic, label, words, run: () => accountAction(id) });
+  return [
+    S.features.replay && live && { icon: 'history', label: 'Time Machine: practise on a past session', words: 'replay', quick: true, run: onTerminal(() => import('./replay.js').then(m => m.open())) },
+    S.features.finder && { icon: 'bulb', label: 'Find a strategy for my view', words: 'finder idea', quick: true, run: onTerminal(() => import('./finder.js').then(m => m.open())) },
+    { icon: 'bell', label: 'New price alert', hint: 'A', words: 'set notify', quick: true, run: onTerminal(() => $('#mAlert').click()) },
+    live && { icon: 'swap', label: `Switch to the ${other.name}`, hint: 'D', words: other.scope, quick: true, run: onTerminal(() => $('#mDesk').click()) },
+    held && { icon: 'x', label: 'Exit all positions…', words: 'close square off', quick: true, run: onTerminal(() => exitAllFlow(dk)) },
+    page('terminal', 1), page('portfolio', 2), page('analytics', 3), page('journal', 4),
+    ...presetList().map(([id, label]) => ({ icon: 'layers', label, hint: 'Strategy', words: 'strategy preset', run: () => strategy(id) })),
+    live && { icon: 'candles', label: 'Show or hide the chart', words: 'tradingview candles', run: onTerminal(() => $('#mChart').click()) },
+    act('rules', 'Risk rules', 'shield', 'daily loss limit lock'), act('capital', 'Starting capital', 'wallet', 'funds money'), act('costs', 'Trading charges', 'sliders', 'brokerage fees costs'), act('account', 'Account and security', 'user', 'password profile'),
+    act('theme', 'Switch light or dark theme', 'moon', 'colour mode'), act('sound', soundEnabled() ? 'Turn sound off' : 'Turn sound on', 'sound', 'mute audio'), act('keys', 'Keyboard shortcuts', 'info', 'help keys'),
+  ].filter(Boolean);
+}
+
 function walletPop() {
-  const dk = curDesk(), m = deskMetrics(dk), lim = S.pf[dk].limits || {};
+  const dk = curDesk(), m = deskMetrics(dk), t = todayResult(dk), lim = S.pf[dk].limits || {}, used = limitUsed(dk, t.total), sum = v => `<dd class="${tone(v)}">${money(v, dk, { sign: true })}</dd>`;
   $('#walletPop').innerHTML = `<h3>${DESKS[dk].name}</h3><dl class="kv"><dt>Cash</dt><dd>${money(m.cash, dk)}</dd><dt>Margin in use</dt><dd>${money(m.margin, dk)}</dd>
     <dt>Available</dt><dd><b>${money(m.available, dk)}</b></dd><dt>Open P&amp;L</dt><dd>${money(m.upl, dk, { sign: true })}</dd><dt>Equity</dt><dd>${money(m.eq, dk)}</dd>
-    ${lim.day ? `<dt>Daily limit</dt><dd>${money(lim.day, dk)}</dd>` : ''}</dl><p class="pop-note">Resting limit orders do not set funds aside; they are checked when they fill.</p>`;
+    </dl><h3 class="mt">Today</h3><dl class="kv"><dt>Closed trades</dt>${sum(t.closed)}<dt>Open positions</dt>${sum(t.open)}<dt>Result</dt>${sum(t.total)}
+    ${lim.day ? `<dt>Loss limit</dt><dd>${money(lim.day, dk)}, ${Math.round(used * 100)}% used</dd>` : ''}</dl>
+    ${lim.day || S.replay ? '' : '<p class="pop-note">The ring beside today\'s result fills as you use up a daily loss limit. <button type="button" class="btn-link" data-act="rules">Set a limit</button></p>'}<p class="pop-note">Resting limit orders do not set funds aside; they are checked when they fill.</p>`;
 }
 
 function resetFlow() {
@@ -335,15 +380,19 @@ async function boot() {
   renderAccount();
   bindMenu($('#acctBtn'), $('#acctMenu'));
   $('#acctMenu').addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b) accountAction(b.dataset.act); });
-  bindPopover($('#wallet'), $('#walletPop'), { onOpen: walletPop });
+  const funds = bindPopover([$('#wallet'), $('#today')], $('#walletPop'), { onOpen: walletPop });
+  $('#walletPop').addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b) { funds.close(); accountAction(b.dataset.act); } });
+  $('#acctMenu').addEventListener('click', e => { const b = e.target.closest('[data-motion]'); if (b) setMotion(b.dataset.motion); });
   bindPopover($('#feedBtn'), $('#feedPop'), { onOpen: () => { renderFeedPop(); loadHealth().then(() => { if (!$('#feedPop').hidden) renderFeedPop(); }); } });
   $('#themeBtn').addEventListener('click', toggleTheme);
-  $('#soundBtn').addEventListener('click', () => { setSound(!soundEnabled()); renderSound(); });
+  $('#soundBtn').addEventListener('click', toggleSound);
+  $('#dockSearch').addEventListener('click', openPicker);
 
   unlockAudio();
   initWatchlist(selectInstrument);
-  initPicker(selectInstrument);
+  initPicker(selectInstrument, commands, () => { if (S.view !== 'terminal') location.hash = '#/terminal'; });
   initTerminal();
+  initBar();
   setPickerLabel();
   renderTerminal();
   showUnseenNotices();
@@ -352,6 +401,11 @@ async function boot() {
     if (['IN', 'GL'].some(d => S.pf[d].journal.length || S.pf[d].pos.length)) {
       toast('New orders now include brokerage, taxes and exchange charges, as in real trading. You can see the rates or switch them off.', { kind: 'info', timeout: 15000, action: { label: 'See charges', fn: costsFlow } });
     }
+  }
+
+  if (deviceCalm() && motionPref() === 'auto' && getPref('motionNote') !== '1') {      // said once: otherwise nobody would know why nothing moves
+    setPref('motionNote', '1');
+    toast('This device asks for less motion, so animations are off. You can turn them on for Paper Desk alone, and change it later in the account menu.', { kind: 'info', timeout: 15000, action: { label: 'Turn on', fn: () => setMotion('full') } });
   }
 
   on('chain', d => {
@@ -363,18 +417,18 @@ async function boot() {
   on('chain-error', () => { renderNotices(); renderChain(); updateFeedPill(); });
   on('aux', () => { updateTicket(); tellView('update'); });
   on('portfolio', () => {
-    renderWorkspace(); updateTicket(); updateWallet();
+    renderWorkspace(); updateTicket(); drawBar();
     tellView('refresh');
   });
   on('equity', () => tellView('renderEquity'));
   on('watchlist', renderWatchlist);
-  on('instrument', () => { renderWatchlist(); S.viewDesk = curDesk(); updateWallet(); updateFeedPill(); });
+  on('instrument', () => { renderWatchlist(); S.viewDesk = curDesk(); drawBar(); updateFeedPill(); });
   on('save-status', renderSaveState);
   renderSaveState({ state: 'saved' });
 
   window.addEventListener('hashchange', route);
   route();
-  updateWallet();
+  drawBar();
   updateFeedPill();
 
   pollActive();
@@ -392,7 +446,7 @@ async function boot() {
     if (document.hidden) return;
     tickTerminal();
     updateFeedPill();
-    updateWallet();
+    drawBar();
     if (!$('#feedPop').hidden) renderFeedPop();
     tellView('update');
   }, 1000);
@@ -402,6 +456,7 @@ async function boot() {
   // the other views load once the page is at rest, so they open at once
   const idle = window.requestIdleCallback || (f => setTimeout(f, 1500));
   setTimeout(() => idle(() => Promise.all(Object.entries(LOAD).map(([k, f]) => f().then(m => { loaded[k] = m; }))).catch(() => {})), 1500);
+  setTimeout(() => idle(preparePicker), 1000);
 }
 
 boot();

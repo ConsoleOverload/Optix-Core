@@ -60,13 +60,15 @@ export async function fetchChain(u, exp, nSide = 20) {
 
 const early = new Map();      // `${sym}|${expiry asked for}` -> request nobody is waiting for yet
 /** Ask for a chain that is about to be needed: the first one while the account is still loading, or one the
- *  user is pointing at. When it is opened it is there, or at least on its way. */
+ *  user is pointing at. When it is opened it is there, or at least on its way. Resolves to the chain. */
 export function warm(u, exp) {
   const key = chainKey(u, exp || ''), have = getChain(u, exp || S.active[u]);
-  if (early.has(key) || (have && serverNow() - have.server_time < 15000)) return;
+  if (early.has(key)) return early.get(key);
+  if (have && serverNow() - have.server_time < 15000) return Promise.resolve(have);
   const p = fetchChain(u, exp);
   early.set(key, p);
   p.then(d => { if (!exp && !S.active[u]) S.active[u] = d.expiry; }, () => {}).finally(() => early.delete(key));
+  return p;
 }
 
 /** Prices rest while nobody is looking: stops, orders and alerts are watched by the server. */

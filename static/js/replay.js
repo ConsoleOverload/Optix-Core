@@ -6,7 +6,7 @@ import { api, setClock } from './api.js';
 import { adopt, sync } from './persist.js';
 import { store, strikesHeld, useSource, pollActive, pollAux } from './market.js';
 import { lineChart } from './charts.js';
-import { dialog, toast, sound } from './ui.js';
+import { announce, dialog, toast, sound } from './ui.js';
 import { renderTerminal } from './terminal.js';
 import { $, esc, icon, money, px, tone, dfmt, DESKS } from './util.js';
 
@@ -76,7 +76,7 @@ async function go(what, body = {}, whole = false, tick = false) {
     if (ch && !ch.error) emit('chain', ch); else emit('chain-error', {});
     if (changed === 'desk') emit('portfolio', {}); else emit('equity', {});
     for (const e of d.events || []) {
-      toast(e.text, { kind: e.kind === 'target' || e.kind === 'filled' ? 'success' : 'warn', timeout: 9000 });
+      announce(e.text, { kind: e.kind === 'target' || e.kind === 'filled' ? 'success' : 'warn', timeout: 9000 });
       sound(e.pl != null ? (e.pl > 0 ? 'gain' : 'loss') : 'order');
     }
     if ((d.events || []).length || S.replay.over) pause();
