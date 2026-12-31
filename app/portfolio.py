@@ -161,9 +161,10 @@ def _contract(raw: dict, desk: str) -> dict:
     return out
 
 
-def _entry_facts(raw: dict, out: dict, fields=("fee", "s0", "iv0", "g", "pop")) -> None:
+def _entry_facts(raw: dict, out: dict, fields=("fee", "s0", "f0", "iv0", "g", "pop")) -> None:
     """Optional facts recorded when a trade opens or closes, used for charges and the trade coach:
-    fee paid, underlying price (s0, s1), implied volatility in % (iv0, iv1), order group and the
+    fee paid, underlying price (s0, s1), where the options saw it if that was elsewhere (f0, f1; see
+    surface.seen_spot), implied volatility in % (iv0, iv1), order group and the
     probability of profit shown at entry."""
     for f in fields:
         if raw.get(f) is None:
@@ -244,7 +245,7 @@ def _journal_entry(raw: dict, desk: str) -> dict:
         out["note"] = _text(raw["note"], 200)
     if raw.get("lev") is not None:
         out["lev"] = _num(raw["lev"], "leverage", 1, 1000)
-    _entry_facts(raw, out, ("fee", "s0", "iv0", "s1", "iv1", "g", "pop"))
+    _entry_facts(raw, out, ("fee", "s0", "f0", "iv0", "s1", "f1", "iv1", "g", "pop"))
     if raw.get("settled"):
         out["settled"] = True
         if raw.get("settleSpot") is not None:
@@ -471,7 +472,7 @@ def settle(desk: str, state: dict, now: int = None, price: Callable = None) -> T
             "id": p.get("id"), "u": p["u"], "K": K, "c": cp, "q": q, "e": e, "x": x, "pl": pl,
             "t0": p.get("t", 0), "t1": ts, "n": note, "exp": p.get("exp", ""), "expLabel": exp_label,
             "settled": True, "settleSpot": S, "s1": S, "fee": paid,
-            **{k: p[k] for k in ("s0", "iv0", "g", "pop") if p.get(k) is not None},
+            **{k: p[k] for k in ("s0", "f0", "iv0", "g", "pop") if p.get(k) is not None},
         })
         text = f"{label} ({exp_label}) expired: " + (f"ITM, settled at {cur}{x:,.2f}" if x > 0 else "worthless")
         notice(state, "settled", text, now, pl=pl, ref=p.get("id") or 0)

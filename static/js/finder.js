@@ -7,7 +7,7 @@
 // the market's proportions stay. Results are shown under both sets of odds.
 import { S, curDesk, emit } from './state.js';
 import { serverNow } from './api.js';
-import { N, RATE, YEAR_MS, atmIv, estFill, expiryInfo, getChain, intr, lotOf, margin } from './pricing.js';
+import { N, RATE, YEAR_MS, atmIv, carryOf, estFill, expiryInfo, getChain, intr, lotOf, margin } from './pricing.js';
 import { orderFee, costsOn } from './costs.js';
 import { fetchChain } from './market.js';
 import { dialog, toast } from './ui.js';
@@ -200,12 +200,12 @@ export async function open() {
           if (mine !== token) return;
         }
         const inside = v === 'above' ? x => x >= a : v === 'below' ? x => x <= a : v === 'between' ? x => x >= a && x <= b : x => Math.abs(x / S0 - 1) >= a / 100;
-        const T = (e.ts - serverNow()) / YEAR_MS, vol = atmIv(u, code), quoted = ch.live && ch.rows.some(r => r.C.bid && r.C.ask);
+        const T = (e.ts - serverNow()) / YEAR_MS, vol = atmIv(u, code), r = RATE[dk] + carryOf(u, code), quoted = ch.live && ch.rows.some(r => r.C.bid && r.C.ask);
         const at = ch.rows.findIndex(r => r.k === ch.atm_strike), ks = ch.rows.slice(Math.max(0, at - 16), at + 17).map(r => r.k);
         // where the exchange quotes prices, a strike without a quote on that side cannot be traded on it
         const price = (K, c, side) => { const p = estFill(u, K, c, code, e.ts, side); return !p || (quoted && p.basis !== (side > 0 ? 'ask' : 'bid')) ? null : p.px; };
-        const base = { S0, vol, T, r: RATE[dk], ks, inside, price, fee: (c, q, p) => orderFee(dk, u, c, q, p, S0), endFee: endFee(dk, u), both: v === 'move', lot: lotOf(u), risk, funds: st.cash - margin(st.pos) };
-        const { p } = odds(S0, vol, T, RATE[dk], inside, 0.5);
+        const base = { S0, vol, T, r, ks, inside, price, fee: (c, q, p) => orderFee(dk, u, c, q, p, S0), endFee: endFee(dk, u), both: v === 'move', lot: lotOf(u), risk, funds: st.cash - margin(st.pos) };
+        const { p } = odds(S0, vol, T, r, inside, 0.5);
         if (!st0.sureSet) f('fiSure').value = Math.round(Math.min(0.92, p + (1 - p) * 0.35) * 100);
         const sure = +f('fiSure').value / 100;
         f('fiSureOut').textContent = `${Math.round(sure * 100)}%`;

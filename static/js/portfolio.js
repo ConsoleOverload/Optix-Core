@@ -1,7 +1,7 @@
 // Portfolio view: per-desk balances, open risk and Greek exposure. INR and USD are never summed.
 import { S } from './state.js';
 import { serverNow } from './api.js';
-import { deskMetrics, greeksOf, margin, analyzePayoff, quote, atmIv } from './pricing.js';
+import { deskMetrics, greeksOf, margin, analyzePayoff, quote, atmIv, carryOf } from './pricing.js';
 import { positionsTable, updatePositionCells } from './positions.js';
 import { lineChart } from './charts.js';
 import { $, esc, icon, money, px, num, pct, tone, sig, DESKS, timeIn, keepFocus, setHtml } from './util.js';
@@ -137,7 +137,7 @@ function renderExposure() {
     totTh += t;
     const legs = ps.map(p => {
       const q = quote(p.u, p.K, p.c, p.exp);
-      return { c: p.c, K: p.K, q: p.q, e: p.e, expTs: p.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(p.u, p.exp) };
+      return { c: p.c, K: p.K, q: p.q, e: p.e, expTs: p.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(p.u, p.exp), carry: carryOf(p.u, p.exp) };
     });
     let worst = '—';
     if (S0 && ps.every(p => p.c === 'F' || p.expTs > serverNow())) {

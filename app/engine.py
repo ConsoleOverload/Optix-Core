@@ -32,6 +32,7 @@ class Quote(NamedTuple):
     ask: Optional[float]
     iv: Optional[float]
     spot: Optional[float]
+    seen: Optional[float] = None      # where the options see the underlying, if not at `spot`: what `iv` goes by
 
 
 class Prices:
@@ -71,7 +72,7 @@ class Prices:
         ch = self.chains.get((p["u"], p["exp"]))
         r = self.row(p) if ch else None
         q = r[p["c"]] if r else None
-        return Quote(q["mark"], q["bid"], q["ask"], q["iv"], ch["spot"]) if q and q["mark"] else None
+        return Quote(q["mark"], q["bid"], q["ask"], q["iv"], ch["spot"], ch.get("seen")) if q and q["mark"] else None
 
     def any_mark(self, p: dict) -> Optional[float]:
         """Latest known price, even while the market is closed. For checking levels, not for trading."""
@@ -270,11 +271,13 @@ def close(desk: str, st: dict, p: dict, q: Quote, kind: str, why: str, now: int,
     st["pos"] = [y for y in st["pos"] if y is not p]
     j = {"id": p["id"], "u": p["u"], "K": p["K"], "c": p["c"], "q": p["q"], "e": p["e"], "x": x, "pl": pl, "fee": total,
          "t0": p.get("t", 0), "t1": now, "n": why, "kind": kind, "exp": p.get("exp", ""), "expLabel": p.get("expLabel", "")}
-    for k in ("lev", "s0", "iv0", "g", "pop"):
+    for k in ("lev", "s0", "f0", "iv0", "g", "pop"):
         if p.get(k) is not None:
             j[k] = p[k]
     if q.spot:
         j["s1"] = q.spot
+    if q.seen:
+        j["f1"] = q.seen
     if q.iv:
         j["iv1"] = q.iv
     st["journal"].append(j)
@@ -333,6 +336,8 @@ def act(desk: str, st: dict, px: Prices) -> List[dict]:
         np.update(e=x, fill="limit", t=now, sl=o.get("sl"), tp=o.get("tp"), fee=fee)
         if q.spot:
             np["s0"] = q.spot
+        if q.seen:
+            np["f0"] = q.seen
         if q.iv:
             np["iv0"] = q.iv
         cost = 0.0 if o["c"] == "F" else o["q"] * x

@@ -4,7 +4,7 @@ is often late or refuses to answer.
 
 Each provider module offers the same few functions: enabled(), expiries(inst), chain(inst, day, ttl, lot) and
 prices([inst, ...]). What they do not all give is added here: when the prices last changed, and the volatility that
-each option's own price implies.
+each option's own price implies (surface.py), which is used in place of a broker's own so that every source agrees.
 """
 import datetime as dt
 import threading
@@ -12,7 +12,7 @@ import time
 from types import ModuleType
 from typing import Dict, List, Optional, Tuple
 
-from . import bs, config, expiry, surface
+from . import config, expiry, surface
 from .instruments import ALL, Instrument
 from .net import CACHE, UpstreamError
 from .providers import groww, upstox, zerodha
@@ -23,7 +23,6 @@ RECENT = 25.0                                             # a chain asked for wi
 RATE = 0.065                                              # as market.RATE["INR"]
 _watched: Dict[Tuple[str, str], float] = {}
 _changed: Dict[tuple, Tuple[int, int]] = {}               # (broker, symbol, expiry) -> (what the prices were, since when)
-_solved: Dict[tuple, Tuple[int, tuple]] = {}
 _batch = threading.Lock()
 _asked: Dict[str, float] = {}
 _got: Dict[Tuple[str, str], Tuple[float, dict]] = {}
@@ -71,37 +70,18 @@ def _since(key: tuple, c: dict) -> int:
     return was[1]
 
 
-def _with_vols(key: tuple, c: dict, ts: int) -> Tuple[dict, Optional[float]]:
-    """(rows with the volatility each option's own price implies, marked `calc`; the underlying as the options see it),
-    for a broker that gives none. Otherwise the rows as they are, and None."""
-    rows = c["rows"]
-    if any(q.get("iv") for row in rows.values() for q in row.values()):
-        return rows, None
-    done = _solved.get(key)
-    if not done or done[0] != c["fetched"]:
-        near = {k: {s: px for s, q in rows[k].items() if (px := surface.price_of(q))} for k in sorted(rows, key=lambda k: abs(k - c["spot"]))[:120]}
-        T = bs.years_to(ts, expiry.now_ms())
-        seen = surface.seen_spot(near, c["spot"], T, RATE)
-        v = surface.vols(near, seen, T, RATE)
-        out = {k: {s: {**q, "iv": v[k][s]["iv"], "calc": True} if k in v else q for s, q in row.items()} for k, row in rows.items()}
-        if len(_solved) > 200:
-            _solved.clear()
-        done = _solved[key] = (c["fetched"], (out, seen))
-    return done[1]
-
-
 def expiries(b: ModuleType, inst: Instrument) -> List[dt.date]:
     return b.expiries(inst)
 
 
 def chain(b: ModuleType, inst: Instrument, day: dt.date, lot: float) -> Dict:
-    """{'spot', 'rows', 'seen' (see _with_vols), 'as_of' (when the prices are from, ms), 'fetched', 'stale'}. Raises when
-    the broker is away."""
+    """{'spot', 'rows' and 'seen' (see surface.solve), 'as_of' (when the prices are from, ms), 'fetched', 'stale'}. Raises
+    when the broker is away."""
     c, key = b.chain(inst, day, ttl(b, inst, day), lot), (_name(b), inst.sym, day.isoformat())
     as_of, now = c.get("as_of") or _since(key, c), expiry.now_ms()
     if expiry.session("IN", inst.kind, now)["state"] != "open":
         as_of = min(as_of, expiry.last_close(now))
-    rows, seen = _with_vols(key, c, expiry.nse_ts(day, inst.kind == "stock"))
+    rows, seen = surface.solved(key, c["fetched"], c["rows"], c["spot"], expiry.nse_ts(day, inst.kind == "stock"), RATE)
     return {**c, "rows": rows, "seen": seen, "as_of": as_of}
 
 

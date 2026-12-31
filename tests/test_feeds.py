@@ -141,6 +141,82 @@ class Estimates(unittest.TestCase):
             self.assertAlmostEqual(atm["C"]["iv"], 20.0, delta=0.3)      # not the 60% of the guess
             self.assertTrue(any("estimated from" in n for n in c["notes"]))
 
+    # ---- options that see the underlying elsewhere than the index
+    def quoted(self, seen, wide=0.0):
+        """A chain as NSE gives it: real prices, and volatilities it worked out from the index."""
+        T, rows = bs.years_to(self.ts, self.now), {}
+        for k in range(900, 1101, 20):
+            for s in "CP":
+                px = bs.greeks(seen, k, T, 0.20, s, 0.065)["price"]
+                gap = px * (wide or 0.02)
+                rows.setdefault(float(k), {})[s] = {"ltp": px, "bid": px - gap / 2, "ask": px + gap / 2, "oi": 10,
+                                                    "iv": (bs.implied_vol(px, self.S, k, T, s, 0.065) or 0) * 100 or None, "delta": .9, "gamma": .9, "theta": .9, "vega": .9}
+        return rows
+
+    def test_call_and_put_of_a_strike_agree(self):
+        T, rows = bs.years_to(self.ts, self.now), self.quoted(996.0)
+        self.assertGreater(abs(rows[1000.0]["C"]["iv"] - rows[1000.0]["P"]["iv"]), 1.5)      # as NSE has it
+        rows[1080.0]["C"] = {"oi": 3}
+        out, seen = surface.solve(rows, self.S, T, 0.065)
+        self.assertAlmostEqual(seen, 996.0, places=1)
+        for k in (900.0, 1000.0, 1060.0):
+            self.assertAlmostEqual(out[k]["C"]["iv"], 20.0, places=1)
+            self.assertAlmostEqual(out[k]["P"]["iv"], 20.0, places=1)
+        self.assertEqual((out[1000.0]["C"]["calc"], out[1000.0]["C"]["delta"], "calc" in out[1080.0]["C"], out[1080.0]["C"]["fill"]), (True, None, False, True))
+        self.assertEqual(rows[1000.0]["C"]["delta"], .9)      # the chain that was handed in is left alone: the tape keeps it
+
+    def test_prices_that_do_not_tell_are_not_compared(self):
+        T = bs.years_to(self.ts, self.now)
+        self.assertEqual(surface.solve(self.quoted(996.0, wide=0.6), self.S, T, 0.065)[1], self.S)      # quoted too loosely
+        last = {k: {s: {"ltp": q["ltp"]} for s, q in row.items()} for k, row in self.quoted(996.0).items()}
+        self.assertAlmostEqual(surface.solve(last, self.S, T, 0.065)[1], 996.0, places=1)              # a source without bid and ask
+        few = {1000.0: {"C": {"ltp": 5, "iv": 9.0}, "P": {}}}
+        self.assertEqual(surface.solve(few, self.S, T, 0.065), (few, None))
+
+    def test_the_live_chain_of_nse_goes_by_its_prices(self):
+        rows, kept = self.quoted(985.0), []
+        answer = {"spot": self.S, "rows": rows, "as_of": self.now, "fetched": self.now, "stale": False}
+        surface._solved.clear()
+        with mock.patch.object(nse, "chain", return_value=answer), mock.patch.object(nse, "contract_info", return_value={"expiries": [self.day]}), \
+             mock.patch.object(nse, "lot_sizes", return_value={}), mock.patch.object(closes, "lot", return_value=None), mock.patch.object(market, "prev_close", return_value=None), \
+             mock.patch.object(market.brokers, "enabled", return_value=[]), mock.patch.object(market.tape, "offer", lambda *a: kept.append(a[4])):
+            c = market.get_chain(resolve("NIFTY"), self.code)
+            skew = gamma.exposure(resolve("NIFTY"), self.code)["skew"]
+        by = {r["k"]: r for r in c["rows"]}
+        for r in c["rows"]:
+            for s in "CP":
+                self.assertAlmostEqual(r[s]["iv"], 20.0, delta=.3)
+                # every real quote counts, also those deep in the money that are worth less than the index says
+                self.assertEqual(r[s]["src"]["mark"], "mid", (r["k"], s))
+                self.assertEqual(r[s]["src"]["iv"], "price" if abs(r["k"] / 985 - 1) < .04 else r[s]["src"]["iv"])      # further out some are worth less than a tick
+        self.assertLess(by[900.0]["C"]["mark"], 0.97 * 100)
+        self.assertAlmostEqual(by[1000.0]["C"]["delta"] - by[1000.0]["P"]["delta"], 1.0, places=2)
+        self.assertAlmostEqual(c["seen"], 985.0, delta=.1)
+        self.assertAlmostEqual(skew["gap"], 0, delta=.2)      # one volatility for all: no skew
+        self.assertIn("each option's price", c["methods"]["iv"])
+        self.assertIs(kept[0], rows)
+
+    def test_an_old_price_is_still_not_believed(self):
+        rows = self.quoted(self.S)
+        rows[900.0]["C"] = {"ltp": 60.0}                       # traded when the index stood lower
+        exps = expiry.build_expiries([self.day], "IN")
+        out, seen = surface.solve(rows, self.S, bs.years_to(self.ts, self.now), 0.065)
+        body = market._assemble(resolve("NIFTY"), self.S, exps, exps[0], out, None, 20, 20, fwd=seen)
+        q = next(r for r in body["rows"] if r["k"] == 900.0)["C"]
+        self.assertEqual((q["src"]["mark"], q["mark"] > 100), ("model", True))
+
+    def test_the_gap_to_the_index_lasts_for_its_day(self):
+        T, px = bs.years_to(self.ts, self.now), {k: {s: q["ltp"] for s, q in row.items()} for k, row in self.quoted(996.0).items()}
+        for t, want in ((self.now, 0.996), (self.now - 86_400_000, 1.0)):
+            surface._done.clear()
+            with mock.patch.object(surface, "_candidates", return_value=[(t, "x", self.S, px)]):
+                self.assertAlmostEqual(surface.anchor(resolve("TCS"), self.code, self.ts, 0.065).premium, want, places=3)
+        with mock.patch.object(surface, "_candidates", return_value=[(self.now, "x", self.S, px)]):
+            surface._done.clear()
+            c = self.chain("TCS", None)
+        q = next(r for r in c["rows"] if r["k"] == 1000.0)["C"]
+        self.assertAlmostEqual(q["mark"], px[1000.0]["C"], delta=.06)      # same moment, same index: the last real price
+
     def test_a_guess_is_called_one(self):
         self.assertIn("can be far off", " ".join(self.chain("TCS", None)["notes"]))
 

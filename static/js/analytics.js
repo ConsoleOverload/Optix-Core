@@ -2,7 +2,7 @@
 // snapshots recorded while the desk is open; scenarios reprice actual open positions.
 import { S } from './state.js';
 import { serverNow } from './api.js';
-import { analyzePayoff, bs, intr, quote, atmIv, priceInfo, RATE, YEAR_MS } from './pricing.js';
+import { analyzePayoff, bs, intr, quote, atmIv, priceInfo, carryOf, seenAt, RATE, YEAR_MS } from './pricing.js';
 import { lineChart, columnChart, barChart, payoffChart } from './charts.js';
 import { classify, KIND_NAMES } from './journal.js';
 import { renderCoach } from './coach.js';
@@ -177,19 +177,20 @@ function renderScenarios() {
   const r = RATE[dk];
   const legs = ps.map(p => {
     const q = quote(p.u, p.K, p.c, p.exp), info = priceInfo(p.u, p.K, p.c, p.exp, p.expTs);
-    return { p, c: p.c, K: p.K, q: p.q, e: p.e, expTs: p.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(p.u, p.exp), mark: info ? info.v : p.e };
+    return { p, c: p.c, K: p.K, q: p.q, e: p.e, expTs: p.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(p.u, p.exp), carry: carryOf(p.u, p.exp), mark: info ? info.v : p.e };
   });
   const horizon = legs.some(l => l.c !== 'F') ? Math.min(...legs.filter(l => l.c !== 'F').map(l => l.expTs)) : null;
   // "Now" columns compare model with model, so no move and no volatility change is exactly zero; the
   // expiry column compares the payoff with today's market price
-  const now0 = new Map(legs.filter(l => l.c !== 'F').map(l => [l, bs(S0, l.K, l.c, (l.expTs - now) / YEAR_MS, Math.max(0.01, l.iv), r).price]));
+  const worth = (l, x, T, iv) => bs(seenAt(x, l.carry, T), l.K, l.c, T, Math.max(0.01, iv), r).price;
+  const now0 = new Map(legs.filter(l => l.c !== 'F').map(l => [l, worth(l, S0, (l.expTs - now) / YEAR_MS, l.iv)]));
   const valueAt = (x, ivShift, atHorizon) => legs.reduce((a, l) => {
     if (l.c === 'F') return a + l.q * (x - S0);
     let v;
     if (atHorizon && l.expTs <= horizon + 1000) v = intr(x, l.K, l.c);
     else {
       const T = ((atHorizon ? l.expTs - horizon : l.expTs - now)) / YEAR_MS;
-      v = bs(x, l.K, l.c, T, Math.max(0.01, l.iv + ivShift), r).price;
+      v = worth(l, x, T, l.iv + ivShift);
     }
     return a + l.q * (v - (atHorizon ? l.mark : now0.get(l)));
   }, 0);
@@ -207,7 +208,7 @@ function renderScenarios() {
     ${legs.some(l => l.c !== 'F') ? `<div class="section-gap"><h3 class="eyebrow">Combined payoff against entry prices</h3>
       <div class="chart-box" id="anPay"></div><div class="chart-readout" id="anPayRead"></div></div>` : ''}`;
   if (legs.some(l => l.c !== 'F')) {
-    const a = analyzePayoff(legs.map(l => ({ c: l.c, K: l.K, q: l.q, e: l.e, expTs: l.expTs, iv: l.iv })), S0, dk, ps.reduce((t, p) => t + (p.fee || 0), 0));
+    const a = analyzePayoff(legs.map(l => ({ c: l.c, K: l.K, q: l.q, e: l.e, expTs: l.expTs, iv: l.iv, carry: l.carry })), S0, dk, ps.reduce((t, p) => t + (p.fee || 0), 0));
     payoffChart($('#anPay'), a, {
       spot: S0, fmtX: x => px(x, dk), fmtY: (v, full) => money(v, dk, { sign: !!full }), readout: $('#anPayRead'), height: 220,
       ariaLabel: `Combined payoff of open ${u} positions.`,

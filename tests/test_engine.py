@@ -79,6 +79,13 @@ class Costs(unittest.TestCase):
             self.assertAlmostEqual(j["fee"], 25 + fee)
             self.assertEqual((j["s0"], j["s1"], j["iv0"], j["g"], len(ev)), (24900.0, 25100.0, 12.0, 1, 1))
 
+    def test_a_trade_remembers_where_the_options_saw_the_underlying(self):
+        st = {**portfolio.fresh_state("IN"), "pos": [{"id": 1, "u": "NIFTY", "K": 25000.0, "c": "C", "q": 65.0, "e": 50.0, "exp": "2026-12-15", "s0": 24900.0, "f0": 24880.0, "iv0": 12.0}]}
+        j = engine.close("IN", st, st["pos"][0], engine.Quote(60.0, 59.0, 61.0, 13.0, 24950.0, 24940.0), "manual", "", 1)
+        self.assertEqual((j["s0"], j["f0"], j["iv0"], j["s1"], j["f1"], j["iv1"]), (24900.0, 24880.0, 12.0, 24950.0, 24940.0, 13.0))
+        kept = portfolio._journal_entry(j, "IN")
+        self.assertEqual((kept["f0"], kept["f1"]), (24880.0, 24940.0))
+
 
 class Engine(unittest.TestCase):
     def setUp(self):
@@ -297,8 +304,8 @@ class Gamma(unittest.TestCase):
     def rows(self, calls, puts):
         return {float(k): {"C": {"iv": 20.0, "oi": calls.get(k, 0)}, "P": {"iv": 22.0, "oi": puts.get(k, 0)}} for k in range(90, 111)}
 
-    def exposure(self, calls, puts, spot=100.0):
-        with mock.patch.object(gamma, "_quotes", return_value=(spot, self.rows(calls, puts), 5, "NSE")), mock.patch.object(market, "_lot", return_value=10), \
+    def exposure(self, calls, puts, spot=100.0, seen=None):
+        with mock.patch.object(gamma, "_quotes", return_value=(spot, self.rows(calls, puts), 5, "NSE", seen)), mock.patch.object(market, "_lot", return_value=10), \
              mock.patch.object(expiry, "now_ms", return_value=expiry.nse_ts(dt.date(2029, 12, 1))):
             return gamma.exposure(BY_SYM["NIFTY"], self.CODE)
 
@@ -315,6 +322,13 @@ class Gamma(unittest.TestCase):
         self.assertTrue(98 < f < 102)
         self.assertTrue(self.exposure(calls, puts, f - .5)["net"] < 0 < self.exposure(calls, puts, f + .5)["net"])
         self.assertGreater(self.exposure(calls, puts)["skew"]["gap"], 0)
+
+    def test_levels_are_those_of_the_index_wherever_the_options_see_it(self):
+        calls, puts = {104: 100, 105: 100, 100: 1}, {96: 100, 95: 100}
+        a, b = self.exposure(calls, puts), self.exposure(calls, puts, seen=101.0)
+        self.assertAlmostEqual(b["flip"], a["flip"] / 1.01, delta=.05)      # the options get there while the index is still 1% lower
+        self.assertEqual([x["k"] for x in b["strikes"]], [x["k"] for x in a["strikes"]])
+        self.assertEqual(b["smile"], a["smile"])
 
     def test_what_cannot_be_known_is_said(self):
         shared.GAMMA.clear()

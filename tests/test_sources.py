@@ -40,7 +40,7 @@ class Isolated(unittest.TestCase):
     def setUp(self):
         db.init()
         CACHE._slots.clear()
-        for d in (brokers._changed, brokers._solved, brokers._watched, brokers._asked, brokers._got, surface._done, closes._missing, expiry._published):
+        for d in (brokers._changed, surface._solved, brokers._watched, brokers._asked, brokers._got, surface._done, closes._missing, expiry._published):
             d.clear()
         for b in net.BREAKERS.values():
             b.ok()

@@ -19,7 +19,7 @@ const { orderFee } = await import('../static/js/costs.js');
 const { attribute, verdict, strategies, patterns, predictionScore } = await import('../static/js/coach.js');
 const persist = await import('../static/js/persist.js');
 const { api } = await import('../static/js/api.js');
-const { margin, closedReason, toTick, probProfit, analyzePayoff, N, YEAR_MS, bs } = await import('../static/js/pricing.js');
+const { margin, closedReason, toTick, probProfit, analyzePayoff, N, YEAR_MS, bs, carryOf, seenAt, priceInfo } = await import('../static/js/pricing.js');
 const { placeOptions } = await import('../static/js/trade.js');
 const { pollingPaused, pollActive, strikesHeld, warm } = await import('../static/js/market.js');
 const { strikeIndex } = await import('../static/js/oi.js');
@@ -190,6 +190,27 @@ test('probability of profit matches Black-Scholes', () => {
   for (const bad of [[0, vol, T], [S0, 0, T], [S0, vol, 0], [undefined, vol, T], [S0, NaN, T]]) assert.equal(probProfit(() => 1, ...bad), null);
 });
 
+test('prices start from where the options see the index', () => {
+  const now = Date.now(), ts = now + 5 * 864e5, T = 5 / 365, S0 = 25300, seen = 25240, K = 25300, vol = 0.108;
+  const keep = { chains: S.chains, spot: S.spot, inst: S.inst };
+  Object.assign(S, { chains: { 'X|e': { sym: 'X', spot: S0, seen, atm_iv: 10.8, expiry_ts: ts, server_time: now, rows: [] }, 'X|f': { sym: 'X', spot: S0, seen: null, expiry_ts: ts, server_time: now, rows: [] } },
+    spot: { X: S0 }, inst: { X: { desk: 'IN' } } });
+  try {
+    const carry = carryOf('X', 'e');
+    near(seenAt(S0, carry, T), seen, 1e-6);
+    assert.ok(Math.abs(seenAt(S0, carry, T / 100) - S0) < 1);                // gone by expiry
+    assert.deepEqual([carryOf('X', 'f'), carryOf('X', 'none'), seenAt(7, 0, T)], [0, 0, 7]);
+    const e = bs(seen, K, 'C', T, vol, 0.065).price, leg = { c: 'C', K, q: 65, e, iv: vol, expTs: ts, carry };
+    const a = analyzePayoff([leg], S0, 'IN');
+    near(a.today(S0), 0, 1);                                                 // bought at the real price: nothing gained or lost yet
+    assert.ok(Math.abs(analyzePayoff([{ ...leg, carry: 0 }], S0, 'IN').today(S0)) > 1000);
+    near(a.pnlAt(S0, a.horizon), a.atExp(S0), 1e-9);                         // settled at the index
+    near(probProfit(a.atExp, S0, vol, T, 0.065 + carry), probProfit(a.atExp, seen, vol, T, 0.065), 1e-9);
+    const at = priceInfo('X', K, 'C', 'e', ts);                              // a strike outside the chain
+    assert.ok(at.src === 'model' && Math.abs(at.v - e) < 0.1);
+  } finally { Object.assign(S, keep); }
+});
+
 test('what-if values agree with today and with expiry', () => {
   const exp = Date.now() + 20 * 864e5, leg = (c, K, q, e, more = 0) => ({ c, K, q, e, iv: 0.2, expTs: exp + more });
   const a = analyzePayoff([leg('C', 100, 1, 3), leg('C', 110, -1, 1)], 100, 'GL');
@@ -316,6 +337,14 @@ test('delta and gamma add up to the price movement', () => {
   near(a.delta + a.gamma, a.dir, 1e-6);
   assert.ok(a.gamma > 0 && a.delta > a.gamma);             // a bought option gains exposure as it goes the right way
   near(a.dir + a.time + a.vol + a.other + a.fee, 13000, 1e-6);
+});
+
+test('the coach goes by where the options saw the index', () => {
+  const day = 864e5, exp = Date.UTC(2026, 11, 29, 10), t0 = exp - 7 * day, t1 = exp - 6 * day, val = (x, t, v) => bs(x, 25000, 'C', (exp - t) / YEAR_MS, v / 100, 0.065).price;
+  const e = val(24950, t0, 12), x = val(25260, t1, 13);
+  const j = { c: 'C', K: 25000, q: 65, e, x, pl: (x - e) * 65, fee: 0, exp: '2026-12-29', s0: 25000, f0: 24950, s1: 25300, f1: 25260, iv0: 12, iv1: 13, t0, t1 };
+  near(attribute(j, 'IN').other, 0, 1e-6);                                    // bought and sold at the model's price: no bid-ask gap to explain
+  assert.ok(Math.abs(attribute({ ...j, f0: undefined, f1: undefined }, 'IN').other) > 100);
 });
 test('the ticket knows that calendars get no relief on expiry day', () => {
   const today = new Date(Date.now() + 198e5).toISOString().slice(0, 10), ts = Date.parse(today + 'T10:00:00Z'), p = { u: 'NIFTY', c: 'C', K: 25000, e: 50 };

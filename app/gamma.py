@@ -19,8 +19,9 @@ REACH = 0.12           # strikes further than this from spot have next to no gam
 GRID = 48              # prices tried when looking for the level where the sign changes
 
 
-def _quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int, str]:
-    """(spot, every listed strike, data time, venue) of an expiry, from the exchange. Raises without a live source."""
+def _quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int, str, Optional[float]]:
+    """(spot, every listed strike, data time, venue, the underlying as the options see it if that is known) of an expiry,
+    from the exchange. Raises without a live source."""
     if inst.desk == "IN":
         return market.live_quotes(inst, code)
     day, delta = expiry.code_date(code), code.endswith(expiry.DELTA)
@@ -29,7 +30,7 @@ def _quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int,
     c = (crypto.delta_options if delta else crypto.bybit_options)(inst.sym, config.CHAIN_TTL)
     if day not in c["chains"]:
         raise market.NoData("That expiry is not listed.")
-    return market.get_spot(inst)["price"], c["chains"][day], c["fetched"], "Delta India" if delta else "Bybit"
+    return market.get_spot(inst)["price"], c["chains"][day], c["fetched"], "Delta India" if delta else "Bybit", None
 
 
 def _iv(row: dict, side: str) -> Optional[float]:
@@ -73,7 +74,7 @@ def _flip(spot: float, book: list, root: float) -> Optional[float]:
     return round(min(found, key=lambda x: abs(x - spot)), 2) if found else None
 
 
-def _at_delta(spot: float, rows: Dict[float, dict], T: float, side: str) -> Optional[float]:
+def _at_delta(spot: float, rows: Dict[float, dict], T: float, side: str, r: float) -> Optional[float]:
     """Volatility (%) of the listed option whose delta is nearest to 0.25."""
     best = None
     for k, row in rows.items():
@@ -81,7 +82,7 @@ def _at_delta(spot: float, rows: Dict[float, dict], T: float, side: str) -> Opti
             continue
         v = market._pos((row.get(side) or {}).get("iv"))
         if v:
-            d = abs(abs(bs.greeks(spot, k, T, v / 100, side)["delta"]) - 0.25)
+            d = abs(abs(bs.greeks(spot, k, T, v / 100, side, r)["delta"]) - 0.25)
             if d < 0.1 and (best is None or d < best[0]):
                 best = (d, v)
     return best[1] if best else None
@@ -89,7 +90,7 @@ def _at_delta(spot: float, rows: Dict[float, dict], T: float, side: str) -> Opti
 
 def exposure(inst: Instrument, code: str) -> dict:
     try:
-        spot, rows, when, venue = _quotes(inst, code)
+        spot, rows, when, venue, seen = _quotes(inst, code)
     except (ValueError, market.NoData):
         raise
     except Exception:
@@ -103,14 +104,17 @@ def exposure(inst: Instrument, code: str) -> dict:
     book = _book(spot, rows, market._lot(inst, code) if inst.desk == "IN" else 1.0)
     if len(book) < 3:
         raise market.NoData("Too few strikes have open interest and a volatility to work out gamma exposure.")
+    # Prices here are those of the index. Options see it at `shift` times that, which is the same as strikes further away
+    shift, r = (seen or spot) / spot, market.RATE[inst.currency]
+    book = [(k / shift, iv, c, p) for k, iv, c, p in book]
     k100 = spot * spot * 0.01
-    strikes = [{"k": k, "c": round(c * g * k100, 2), "p": round(-p * g * k100, 2)} for k, iv, c, p in book for g in [_gamma(spot, k, iv, root)]]
+    strikes = [{"k": round(k * shift, 6), "c": round(c * g * k100, 2), "p": round(-p * g * k100, 2)} for k, iv, c, p in book for g in [_gamma(spot, k, iv, root)]]
     top, low = max(strikes, key=lambda x: x["c"]), min(strikes, key=lambda x: x["p"])
-    put, call = _at_delta(spot, rows, T, "P"), _at_delta(spot, rows, T, "C")
+    put, call = (_at_delta(spot * shift, rows, T, s, r) for s in "PC")
     return {"sym": inst.sym, "expiry": code, "spot": spot, "data_time": when, "venue": venue, "strikes": strikes,
             "net": round(sum(x["c"] + x["p"] for x in strikes), 2), "flip": _flip(spot, book, root), "call_wall": top["k"] if top["c"] else None, "put_wall": low["k"] if low["p"] else None,
             "skew": {"put": round(put, 2), "call": round(call, 2), "gap": round(put - call, 2)} if put and call else None,
-            "smile": [[k, round(iv * 100, 2)] for k, iv, _, _ in book]}
+            "smile": [[round(k * shift, 6), round(iv * 100, 2)] for k, iv, _, _ in book]}
 
 
 def term(inst: Instrument) -> dict:

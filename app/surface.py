@@ -9,12 +9,17 @@ When the underlying moves, the curve of volatilities moves along with it: a stri
 strike equally far from the price had before. Tried on the closes of four pairs of days in December 2026 (3,300
 options within 6% of the price), that was off by 20-26% (median) a whole day later, against 22-38% with the
 volatilities left where they were, and 68-112% with a volatility guessed from the underlying's own history.
+
+Options do not see the underlying quite where the index stands (see seen_spot). Volatilities are worked out from where
+they see it. The gap between the two belongs to its day: tried on 14 days of closes in December 2026 (7,600 options of
+8 names), estimates for the day after were off by 5.6% (median) without it, 6.6% with it, and 6.7% with volatilities
+worked out from the index itself.
 """
 import bisect
 import datetime as dt
 import math
 import statistics
-from typing import Dict, NamedTuple, Optional
+from typing import Dict, NamedTuple, Optional, Tuple
 
 from . import bs, expiry, tape
 from .instruments import Instrument
@@ -22,7 +27,9 @@ from .net import CACHE
 from .providers import closes
 
 LOW, HIGH = 0.03, 3.0          # volatilities outside this come from a price that means nothing
-_done: Dict[tuple, dict] = {}
+FIRM = 0.10                    # a gap between bid and ask wider than this share of the price says little about the price
+_done: Dict[tuple, tuple] = {}
+_solved: Dict[tuple, Tuple[int, tuple]] = {}
 
 
 class Anchor(NamedTuple):
@@ -30,6 +37,7 @@ class Anchor(NamedTuple):
     spot: float                  # the underlying's price at that time
     at: int                      # when the prices were real, ms
     what: str                    # e.g. "NSE prices of 11:21 IST"
+    premium: float = 1.0         # where the options saw the underlying, as a multiple of `spot`; 1 once that day is over
 
     def moved(self, S: float) -> Dict[float, dict]:
         """The rows for an underlying that now stands at S."""
@@ -70,7 +78,7 @@ def _iv(px: Optional[float], S: float, K: float, T: float, cp: str, r: float) ->
 
 def vols(prices: Dict[float, Dict[str, float]], S: float, T: float, r: float) -> Dict[float, dict]:
     """Volatility of both options at every strike. The one out of the money leads: it is the one that trades.
-    The other keeps its own only if the two roughly agree. Gaps are filled from the strikes on either side."""
+    The other keeps its own only if the two roughly agree. Gaps are filled from the strikes on either side (`fill`)."""
     own = {}
     for K, px in prices.items():
         c, p = (_iv(px.get(s), S, K, T, s, r) for s in "CP")
@@ -94,13 +102,59 @@ def vols(prices: Dict[float, Dict[str, float]], S: float, T: float, r: float) ->
             else:
                 w = (K - lo) / (hi - lo)
                 c, p = (a + (b - a) * w for a, b in zip(own[lo], own[hi]))
-        out[K] = {"C": {"iv": c * 100}, "P": {"iv": p * 100}}
+        fill = {} if K in own else {"fill": True}
+        out[K] = {"C": {"iv": c * 100, **fill}, "P": {"iv": p * 100, **fill}}
     return out
+
+
+def _firm(q: Optional[dict]) -> Optional[float]:
+    """The middle of bid and ask, if they are close enough together to say what the option is worth."""
+    bid, ask = (q or {}).get("bid"), (q or {}).get("ask")
+    return (bid + ask) / 2 if bid and ask and 0 <= ask - bid <= FIRM * ask else None
+
+
+def solve(rows: Dict[float, dict], S: float, T: float, r: float) -> Tuple[Dict[float, dict], Optional[float]]:
+    """(a live chain with the volatility that each option's own price implies; the underlying as the options see it).
+
+    The volatilities and Greeks that come with a chain are left aside. NSE works them out from the index, but options
+    follow the futures: on 14 chains of 31 December 2026 the call and the put of one strike came out 3.1 points apart on
+    average, up to 6.2, where they have to agree. Worked out from where the options see the underlying, it was 0.07.
+
+    Marked in the rows: `calc`, worked out from the prices at that strike; `fill`, taken from the strikes around it, because
+    it has no price that tells. With too few prices the chain is returned as it is, and None."""
+    quoted = {k: {s: v for s, q in row.items() if (v := _firm(q))} for k, row in rows.items()}
+    prices = {k: {s: v for s, q in row.items() if (v := price_of(q))} for k, row in rows.items()}
+    if sum(len(x) == 2 for x in quoted.values()) >= 2:
+        seen = seen_spot(quoted, S, T, r)
+    elif any((q or {}).get("bid") or (q or {}).get("ask") for row in rows.values() for q in row.values()):
+        seen = S      # quoted, but so loosely that last trades from different hours would be compared
+    else:
+        seen = seen_spot(prices, S, T, r)      # a source without bid and ask
+    v = vols(prices, seen, T, r)
+    if not v:
+        return rows, None
+    none = dict.fromkeys(("delta", "gamma", "theta", "vega"))      # they belonged to the other volatility
+    return {k: {s: {**q, **none, "calc" if prices[k].get(s) and "fill" not in v[k][s] else "fill": True, "iv": v[k][s]["iv"]}
+                for s, q in row.items()} for k, row in rows.items()}, seen
+
+
+def solved(key: tuple, stamp: int, rows: Dict[float, dict], S: float, ts: int, r: float) -> Tuple[Dict[float, dict], Optional[float]]:
+    """`solve` for a contract that expires at ts, done once for each chain received. stamp: when that was."""
+    done = _solved.get(key)
+    if not done or done[0] != stamp:
+        if len(_solved) > 200:
+            _solved.clear()
+        done = _solved[key] = (stamp, solve(rows, S, bs.years_to(ts, expiry.now_ms()), r))
+    return done[1]
 
 
 def _clock(ms: int) -> str:
     t = dt.datetime.fromtimestamp(ms / 1000, expiry.IST)
     return t.strftime("%H:%M IST") if t.date() == dt.datetime.now(expiry.IST).date() else f"{t.day} {t:%b, %H:%M IST}"
+
+
+def _day(ms: int) -> dt.date:
+    return dt.datetime.fromtimestamp(ms / 1000, expiry.IST).date()
 
 
 def _candidates(inst: Instrument, code: str):
@@ -130,12 +184,14 @@ def anchor(inst: Instrument, code: str, ts: int, r: float) -> Optional[Anchor]:
         return None
     for t, what, spot, prices in sorted(_candidates(inst, code), key=lambda c: -c[0]):
         key = (inst.sym, code, t)
-        rows = _done.get(key)
-        if rows is None:
-            rows = vols(prices, spot, bs.years_to(ts, t), r)
+        done = _done.get(key)
+        if done is None:
+            T = bs.years_to(ts, t)
+            seen = seen_spot(prices, spot, T, r)
             if len(_done) > 300:
                 _done.clear()
-            _done[key] = rows
+            done = _done[key] = (vols(prices, seen, T, r), seen / spot)
+        rows, premium = done
         if rows:
-            return Anchor(rows, spot, t, what)
+            return Anchor(rows, spot, t, what, premium if _day(t) == _day(expiry.now_ms()) else 1.0)
     return None

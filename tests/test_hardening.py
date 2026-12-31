@@ -509,7 +509,8 @@ class Providers(Base):
             ch = market.get_chain(BY_SYM["SENSEX"])
         self.assertEqual((ch["live"], ch["venue"], ch["spot"], len(ch["rows"]), ch["prev_close"]), (True, "BSE via Groww", 80000.0, 3, 79000.0))
         atm = next(r for r in ch["rows"] if r["k"] == 80000)
-        self.assertEqual((atm["C"]["iv"], atm["P"]["iv"], atm["C"]["bid"], atm["C"]["src"]["mark"]), (12.5, 13.0, None, "last"))
+        self.assertEqual((atm["C"]["bid"], atm["C"]["src"]["mark"], atm["C"]["src"]["iv"]), (None, "last", "price"))
+        self.assertEqual(atm["C"]["iv"], atm["P"]["iv"])      # from the prices, not Groww's own 12.5 and 13
         self.assertIn("option-chain/exchange/BSE/underlying/SENSEX", asked)
 
 

@@ -321,7 +321,7 @@ def order(book, body: dict) -> str:
             _check_levels(x, q.mark)
             basis = ("ask" if q.ask else "mark") if x["q"] > 0 else ("bid" if q.bid else "mark")
             fills.append(new(x, e=e, fill=basis, fee=fee, sl=x["sl"], tp=x["tp"],
-                             **({"s0": q.spot} if q.spot and x["c"] != "F" else {}), **({"iv0": q.iv} if q.iv else {})))
+                             **({"s0": q.spot} if q.spot and x["c"] != "F" else {}), **({"f0": q.seen} if q.seen else {}), **({"iv0": q.iv} if q.iv else {})))
             cost += 0 if x["c"] == "F" else x["q"] * e
             fees += fee
         _rules(book, desk, st, px, fills)

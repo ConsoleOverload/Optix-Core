@@ -3,7 +3,7 @@
 import { S, curDesk, getPref, setPref, emit } from './state.js';
 import { serverNow } from './api.js';
 import { fetchChain } from './market.js';
-import { getChain, expiryInfo, closedReason, estFill, quote, priceInfo, lotOf, analyzePayoff, probProfit, atmIv, margin, RATE, YEAR_MS } from './pricing.js';
+import { getChain, expiryInfo, closedReason, estFill, quote, priceInfo, lotOf, analyzePayoff, probProfit, atmIv, carryOf, margin, RATE, YEAR_MS } from './pricing.js';
 import { orderCheck, placeOptions, placePerp, legQty, nextId } from './trade.js';
 import { payoffChart } from './charts.js';
 import { dialog, toast, bindTabs, setTabState } from './ui.js';
@@ -337,7 +337,7 @@ function basketGreeks(legs) {
 /** Chance of any profit at the nearest expiry, from the at-the-money IV of that expiry. */
 function popOf(legs, a, dk) {
   const near = legs.reduce((m, l) => (l.expTs < m.expTs ? l : m));
-  return probProfit(a.atExp, S.spot[S.und], atmIv(near.u, near.exp), (a.horizon - a.now) / YEAR_MS, RATE[dk]);
+  return probProfit(a.atExp, S.spot[S.und], atmIv(near.u, near.exp), (a.horizon - a.now) / YEAR_MS, RATE[dk] + carryOf(near.u, near.exp));
 }
 
 let lastAnalysis = null;
@@ -346,7 +346,7 @@ function analysis(legs, chk, dk) {
   if (!S0 || chk.missing) return null;
   const pl = legs.map((l, i) => {
     const q = quote(l.u, l.K, l.c, l.exp);
-    return { c: l.c, K: l.K, q: legQty(l), e: chk.fills[i].px, expTs: l.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(l.u, l.exp) };
+    return { c: l.c, K: l.K, q: legQty(l), e: chk.fills[i].px, expTs: l.expTs, iv: q && q.iv ? q.iv / 100 : atmIv(l.u, l.exp), carry: carryOf(l.u, l.exp) };
   });
   return analyzePayoff(pl, S0, dk, chk.fees);
 }

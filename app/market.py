@@ -299,7 +299,10 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
     `src` says which values are exchange-reported and which are Black-Scholes. Bid/ask/last are
     only ever exchange values (None when the exchange did not quote them).
 
+    fwd: where the options see the underlying, if that is not S. Volatilities, Greeks and model prices go by it.
+
     A quote may also carry   calc  its volatility was worked out from its own real price ("price" in `src`)
+                             fill  its volatility comes from the strikes around it
                              est   a model price made elsewhere, which stands in for the mark
                              old   its last trade is too long ago to say what it is worth now"""
     # time to expiry in whole minutes (5 s on the last day): the model's values then change only when
@@ -308,7 +311,7 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
     step_ms = 60_000 if chosen["ts"] - now > 86_400_000 else 5_000
     T = bs.years_to(chosen["ts"], now - now % step_ms)
     r = RATE[inst.currency]
-    F = fwd or S
+    F, disc = fwd or S, math.exp(-r * T)
     if quotes:
         strikes = sorted(quotes)
         i = min(range(len(strikes)), key=lambda j: abs(strikes[j] - S))
@@ -346,14 +349,17 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
                     mark, msrc = ltp, "last"
                 elif q.get("est"):
                     mark, msrc = q["est"], "model"
-            if mark is None or mark < bs.intrinsic(S, K, cp) * 0.97:
+            # below what exercising is worth: an old price. Judged by the lower of the index and what the options see,
+            # because real quotes deep in the money are often below the first
+            least = min(bs.intrinsic(S, K, cp), max(0.0, F - K * disc if cp == "C" else K * disc - F))
+            if mark is None or mark < least * 0.97:
                 mark, msrc = g["price"], "model"
             # floor at one tick so a buy is never free
             mark = max(_tick(inst.currency, mark), mark)
             xq = {x: _finite(q.get(x)) for x in ("delta", "gamma", "theta", "vega")}
             xg = all(v is not None for v in xq.values())
             chg = _finite(q.get("chg_pct"))
-            src = {"mark": msrc, "iv": "model" if not iv_x or estimated or q.get("est") else "price" if q.get("calc") else "exchange", "greeks": "exchange" if xg else "model"}
+            src = {"mark": msrc, "iv": "model" if not iv_x or estimated or q.get("est") or q.get("fill") else "price" if q.get("calc") else "exchange", "greeks": "exchange" if xg else "model"}
             for k_, v_ in src.items():
                 counts[k_][v_] = counts[k_].get(v_, 0) + 1
             row[cp] = {
@@ -375,7 +381,7 @@ def _assemble(inst: Instrument, S: float, exps: List[dict], chosen: dict, quotes
             }
         rows.append(row)
     atm_k = min(strikes, key=lambda k: abs(k - S)) if strikes else None
-    return {"rows": rows, "atm_strike": atm_k, "atm_iv": round(atm_iv * 100, 2),
+    return {"rows": rows, "atm_strike": atm_k, "atm_iv": round(atm_iv * 100, 2), "seen": round(F, 4) if F != S else None,
             "oi": oi_summary(quotes),
             "model_cells": counts["mark"].get("model", 0), "counts": counts}
 
@@ -389,7 +395,7 @@ def _methods(counts: dict, venue: Optional[str], iv_anchor: Optional[str]) -> di
         greeks = f"Exchange-reported ({venue})"
     elif only("greeks", "model") and only("iv", "exchange"):
         greeks = f"Black-Scholes, from {venue or 'exchange'} implied volatility"
-    elif only("greeks", "model") and only("iv", "price"):
+    elif only("greeks", "model") and "price" in counts.get("iv", {}):
         greeks = "Black-Scholes, from the volatility in each option's price"
     elif only("greeks", "model"):
         greeks = "Black-Scholes model" + (f" (IV anchored to {iv_anchor})" if iv_anchor else "")
@@ -404,7 +410,7 @@ def _methods(counts: dict, venue: Optional[str], iv_anchor: Optional[str]) -> di
         mark = ", ".join(parts[k] for k in ("exchange", "mid", "last", "model") if k in marks)
     iv = (f"{venue} implied volatility" if only("iv", "exchange") else
           "Worked out from each option's price" if only("iv", "price") else
-          "Worked out from each option's price, model smile elsewhere" if "price" in counts.get("iv", {}) else
+          "Worked out from each option's price, or from the strikes around it" if "price" in counts.get("iv", {}) else
           ("Model smile" + (f" anchored to {iv_anchor}" if iv_anchor else "")) if only("iv", "model") else
           f"{venue} where reported, model smile elsewhere")
     return {"mark": mark, "iv": iv, "greeks": greeks}
@@ -463,9 +469,9 @@ def _nse_expiries(inst: Instrument, shared: bool) -> Tuple[List[dict], str]:
     return _calendar_expiries(inst), "rules"
 
 
-def _estimate(inst, S, spot, exps, chosen, rows, what, notes, n_side, extra) -> dict:
+def _estimate(inst, S, spot, exps, chosen, rows, what, notes, n_side, extra, fwd=None) -> dict:
     """A chain from volatilities that were real a while ago, at the underlying's price of now."""
-    body = _assemble(inst, S, exps, chosen, rows, None, inst.step or bs.nice_step(S), n_side, extra=extra, estimated=True)
+    body = _assemble(inst, S, exps, chosen, rows, None, inst.step or bs.nice_step(S), n_side, fwd=fwd, extra=extra, estimated=True)
     return {"S": S, "spot": spot, "body": body, "notes": notes, "venue": None, "iv_anchor": what,
             "source": f"Estimate from {what} (underlying: {spot['source']})", "live": False, "stale": spot["stale"],
             "data_time": spot.get("time") or expiry.now_ms()}
@@ -477,7 +483,7 @@ def _model_chain(inst, exps, chosen, notes, n_side, extra, step_frac=0.0075) -> 
         spot = get_spot(inst)
         if not inst.nse:
             notes.append(f"BSE does not offer its live option prices without a broker. These are estimated from {past.what}, moved to the present SENSEX")
-        return _estimate(inst, spot["price"], spot, exps, chosen, past.moved(spot["price"]), past.what, notes, n_side, extra)
+        return _estimate(inst, spot["price"], spot, exps, chosen, past.moved(spot["price"]), past.what, notes, n_side, extra, spot["price"] * past.premium)
     if inst.desk == "IN" and CACHE.waits(("yq", inst.yahoo), config.SPOT_TTL):
         ahead(lambda: model_atm_vol(inst))      # while the spot price is fetched
     spot = get_spot(inst)
@@ -532,6 +538,14 @@ def _chain_india(inst, requested, n_side, extra=()) -> dict:
     return other
 
 
+def _nse_live(inst: Instrument, code: str) -> dict:
+    """NSE's own chain of an expiry: as nse.chain gives it, with `solved` rows and what they see (surface.solve)."""
+    shut = expiry.session("IN", inst.kind)["state"] == "closed"      # nothing moves: ask NSE less often
+    c = nse.chain(inst.nse, inst.nse_type, dt.date.fromisoformat(code), max(config.CHAIN_TTL, 60) if shut else config.CHAIN_TTL)
+    rows, seen = surface.solved(("nse", inst.sym, code), c["fetched"], c["rows"], c["spot"], expiry_ts(inst, code), RATE["INR"])
+    return {**c, "solved": rows, "seen": seen}
+
+
 def _chain_nse(inst, requested, n_side, extra=(), shared=True):
     if CACHE.waits(("yprev", inst.yahoo), 900):
         ahead(lambda: prev_close(inst), nse.lot_sizes)      # needed below: fetched while NSE answers
@@ -541,14 +555,13 @@ def _chain_nse(inst, requested, n_side, extra=(), shared=True):
     if origin == "rules":
         notes.append("Expiry dates come from the NSE rules calendar (NSE's own list was unreachable)")
     try:
-        shut = expiry.session("IN", inst.kind)["state"] == "closed"      # nothing moves: ask NSE less often
-        c = nse.chain(inst.nse, inst.nse_type, dt.date.fromisoformat(chosen["code"]), max(config.CHAIN_TTL, 60) if shut else config.CHAIN_TTL)
+        c = _nse_live(inst, chosen["code"])
         S = c["spot"]
         if origin == "shared":
             ahead(lambda: nse.contract_info(inst.nse, True))      # now its own list, for next time
         if not c["stale"]:
             _remember(inst.sym, S, "NSE option chain")
-        body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, extra=extra)
+        body = _assemble(inst, S, exps, chosen, c["solved"], None, inst.step or bs.nice_step(S), n_side, fwd=c["seen"], extra=extra)
         if not c["stale"]:
             tape.offer(inst, chosen["code"], c.get("as_of"), S, c["rows"], _lot(inst, chosen["code"]), body["oi"], "NSE")
         spot = {"price": S, "source": "NSE option chain (underlying value)", "stale": c["stale"],
@@ -731,8 +744,9 @@ def present(inst: Instrument, res: dict, now: int, perp: Optional[dict], prev: O
     }
 
 
-def live_quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int, str]:
-    """(spot, every listed strike, data time, venue) of an NSE or BSE expiry, from a live source or not at all."""
+def live_quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], int, str, Optional[float]]:
+    """(spot, every listed strike, data time, venue, the underlying as the options see it) of an NSE or BSE expiry, from a
+    live source or not at all."""
     day = dt.date.fromisoformat(code)
     for b in brokers.enabled():
         try:
@@ -740,12 +754,11 @@ def live_quotes(inst: Instrument, code: str) -> Tuple[float, Dict[float, dict], 
         except Exception as e:  # noqa: BLE001 - the next one
             log.info("%s failed for %s: %s", b.NAME, inst.sym, safe_error(e))
             continue
-        return c["spot"], c["rows"], c["as_of"], brokers.venue(b, inst)
+        return c["spot"], c["rows"], c["as_of"], brokers.venue(b, inst), c["seen"]
     if not inst.nse or config.BROKER_ONLY:
         raise NoData(f"No free feed reports open interest for {inst.sym} options, so this view needs a broker set up on the server." if not inst.nse else "The broker is not answering right now.")
-    shut = expiry.session("IN", inst.kind)["state"] == "closed"
-    c = nse.chain(inst.nse, inst.nse_type, day, max(config.CHAIN_TTL, 60) if shut else config.CHAIN_TTL)
-    return c["spot"], c["rows"], c.get("as_of") or c["fetched"], "NSE"
+    c = _nse_live(inst, code)
+    return c["spot"], c["solved"], c.get("as_of") or c["fetched"], "NSE", c["seen"]
 
 
 def get_quote(inst: Instrument) -> dict:

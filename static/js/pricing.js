@@ -41,6 +41,19 @@ export function rowFor(u, exp, K) {
   return ch._byK.get(+K) || null;
 }
 export const quote = (u, K, c, exp) => { const r = rowFor(u, exp, K); return r ? r[c] : null; };
+/**
+ * Options do not see the underlying quite where the index stands: they follow the futures (`seen` in a chain, worked out
+ * by the server). Volatilities go by that level, so anything priced with them here has to start from it as well. The
+ * gap closes towards expiry, when options are settled at the index itself: hence a yearly rate, 0 where there is none.
+ */
+export function carryOf(u, exp) {
+  const ch = getChain(u, exp);
+  if (!ch || !(ch.seen > 0 && ch.spot > 0 && ch.expiry_ts > ch.server_time)) return 0;
+  return Math.log(ch.seen / ch.spot) / Math.max(MIN_T, (ch.expiry_ts - ch.server_time) / YEAR_MS);
+}
+/** Where options with T years to go see an underlying that stands at x. */
+export const seenAt = (x, carry, T) => (carry ? x * Math.exp(carry * Math.max(T, MIN_T)) : x);
+
 export const atmIv = (u, exp) => { const ch = getChain(u, exp) || anyChain(u); return ch ? ch.atm_iv / 100 : 0.2; };
 export const lotOf = (u, exp) => { const ch = (exp && getChain(u, exp)) || anyChain(u); return ch ? ch.lot : (S.inst[u] ? S.inst[u].lot : 1); };
 
@@ -56,8 +69,8 @@ export function priceInfo(u, K, c, exp, expTs) {
   const q = quote(u, K, c, exp);
   if (q && q.mark != null) return { v: q.mark, src: (q.src && q.src.mark) || 'model', q };
   if (!Sx || !ts) return null;
-  const iv = q && q.iv ? q.iv / 100 : atmIv(u, exp);
-  return { v: toTick(bs(Sx, K, c, (ts - serverNow()) / YEAR_MS, iv, RATE[deskOf(u)]).price, deskOf(u)), src: 'model' };
+  const iv = q && q.iv ? q.iv / 100 : atmIv(u, exp), T = (ts - serverNow()) / YEAR_MS;
+  return { v: toTick(bs(seenAt(Sx, carryOf(u, exp), T), K, c, T, iv, RATE[deskOf(u)]).price, deskOf(u)), src: 'model' };
 }
 export const price = (u, K, c, exp, expTs) => { const i = priceInfo(u, K, c, exp, expTs); return i ? i.v : null; };
 export const markOf = p => price(p.u, p.K, p.c, p.exp, p.expTs) ?? p.e;
@@ -69,7 +82,8 @@ export function greeksOf(p) {
   if (q) return { delta: q.delta, gamma: q.gamma, theta: q.theta, vega: q.vega, src: (q.src && q.src.greeks) || 'model' };
   const Sx = S.spot[p.u], ts = p.expTs;
   if (!Sx || !ts || serverNow() >= ts) return null;
-  return { ...bs(Sx, p.K, p.c, (ts - serverNow()) / YEAR_MS, atmIv(p.u, p.exp), RATE[deskOf(p.u)]), src: 'model' };
+  const T = (ts - serverNow()) / YEAR_MS;
+  return { ...bs(seenAt(Sx, carryOf(p.u, p.exp), T), p.K, p.c, T, atmIv(p.u, p.exp), RATE[deskOf(p.u)]), src: 'model' };
 }
 
 /** Estimated fill for a market order: buys at the ask, sells at the bid. Without a quote: the mark, plus
@@ -157,7 +171,7 @@ export function deskMetrics(dk) {
 
 /**
  * Payoff of a set of legs on one underlying.
- * legs: [{c, K, q (signed units), e (entry price), expTs, iv}] ; perps: {c:'F', q, e}
+ * legs: [{c, K, q (signed units), e (entry price), expTs, iv, carry (see carryOf)}] ; perps: {c:'F', q, e}
  * fees: charges already paid or due on entry, taken off every result.
  * "At expiry" = the nearest option expiry; legs expiring later are valued with Black-Scholes then.
  */
@@ -165,19 +179,21 @@ export function analyzePayoff(legs, S0, dk, fees = 0) {
   const now = serverNow(), r = RATE[dk] || 0;
   const opts = legs.filter(l => l.c !== 'F');
   const horizon = opts.length ? Math.min(...opts.map(l => l.expTs)) : now;
+  /** Model value of a leg with the underlying at x and T years to go. */
+  const worth = (l, x, T, iv = l.iv) => bs(seenAt(Math.max(x, 1e-9), l.carry, T), l.K, l.c, T, iv, r).price;
   const atExp = x => legs.reduce((a, l) => {
     if (l.c === 'F') return a + l.q * (x - l.e);
     if (l.expTs <= horizon + 1000) return a + l.q * (intr(x, l.K, l.c) - l.e);
-    return a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - horizon) / YEAR_MS, l.iv, r).price - l.e);
+    return a + l.q * (worth(l, x, (l.expTs - horizon) / YEAR_MS) - l.e);
   }, -fees);
   const today = x => legs.reduce((a, l) => (l.c === 'F' ? a + l.q * (x - l.e)
-    : a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - now) / YEAR_MS, l.iv, r).price - l.e)), -fees);
+    : a + l.q * (worth(l, x, (l.expTs - now) / YEAR_MS) - l.e)), -fees);
 
   /** Model P&L with the underlying at x, at time ts, with every leg's IV moved by ivPts volatility points. */
   const pnlAt = (x, ts, ivPts = 0) => legs.reduce((a, l) => {
     if (l.c === 'F') return a + l.q * (x - l.e);
     if (l.expTs <= ts + 1000) return a + l.q * (intr(x, l.K, l.c) - l.e);
-    return a + l.q * (bs(Math.max(x, 1e-9), l.K, l.c, (l.expTs - ts) / YEAR_MS, Math.max(0.01, l.iv + ivPts / 100), r).price - l.e);
+    return a + l.q * (worth(l, x, (l.expTs - ts) / YEAR_MS, Math.max(0.01, l.iv + ivPts / 100)) - l.e);
   }, -fees);
 
   const ks = opts.map(l => l.K);
@@ -215,7 +231,8 @@ export function analyzePayoff(legs, S0, dk, fees = 0) {
 
 /**
  * Estimated chance (0 to 1) that pnl(x) is above zero at time T (years), if the underlying moves as its
- * at-the-money implied volatility says: a lognormal spread of prices around the risk-free forward.
+ * at-the-money implied volatility says: a lognormal spread of prices around the forward. r: interest, plus carryOf
+ * where options see the underlying elsewhere than the index.
  * Integrated over price, so it works for any payoff shape. null when an input is missing.
  */
 export function probProfit(pnl, S0, vol, T, r = 0) {

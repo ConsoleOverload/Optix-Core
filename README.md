@@ -112,6 +112,7 @@ Anyone on the same network can then reach the sign-in page, and the connection i
 - **No invented quotes.** Bid, ask and last are shown only when an exchange quoted them.
 - **Open interest is never estimated.** Chains priced by the model (SENSEX without a broker, and gold) have none, and the OI view says so.
 - **Model values are marked.** In a live chain, any mark, IV or Greek that comes from the model instead of the exchange is shown in italics. The footer says how marks, IV and Greeks were produced.
+- **Volatility comes from prices.** For NSE and BSE options, implied volatility and Greeks are worked out here from each option's own bid and ask, starting from the level at which the options themselves see the index. The volatility NSE and brokers send along is not used: NSE's puts the call and the put of one strike several points apart, where they have to agree. The chance of profit, the payoff and the Strategy Finder go by the same level.
 - **Greek units.** Theta is per calendar day and vega per volatility point.
 - **Equity history is real.** The server records it every 5 minutes while you hold positions and after each trade. Periods without live prices are left blank, not filled in.
 
@@ -294,7 +295,7 @@ app/config.py           env / .env settings
 app/instruments.py      indices, global assets, Nifty 50 (single source of truth for the picker)
 app/market.py           unified chain/spot service, live-then-model fallback, settlement prices
 app/brokers.py          live Indian prices from the owner's own broker, whichever is set up
-app/surface.py          estimates from the last real option prices, for when a live chain is missing
+app/surface.py          volatility from option prices: of live chains, and for estimates when one is missing
 app/history.py          real past prices, minute by minute, for the Time Machine
 app/desk.py             orders, exits, risk rules and desk settings, all priced and checked on the server
 app/shared.py           finished chain answers, built once and shared by every viewer
@@ -334,7 +335,8 @@ tests/                  offline tests, test_*.py and frontend.test.mjs; run on G
 API endpoints:
 - **Market data (public, no login):** `GET /api/config`, `GET /api/instruments`, `GET /api/chain?sym=RELIANCE&expiry=2026-12-29`, `GET /api/quote?sym=SOL`, `GET /api/gamma?sym=NIFTY&expiry=2026-12-29`, `GET /api/term?sym=NIFTY`, `GET /api/health` (also says who gives the Indian prices)
   - A chain response carries `feed` (`live`/`model`/`stale`), `data_time`, `session` and `methods`.
-  - Each cell carries a `src` that says whether its mark, IV and Greeks came from the exchange or from the model.
+  - Each cell carries a `src` that says whether its mark, IV and Greeks came from the exchange or from the model; an IV worked out from the option's own price says `price`.
+  - `seen` is the level at which the options see the underlying, or null if that is the spot price.
 - **Accounts:** `POST /api/auth/{signup,login,guest,reset,logout,upgrade}`, `GET /api/auth/me`, `GET /api/account`, `GET /api/account/export`, `POST /api/account/{profile,password,recovery,two-step/start,two-step/enable,two-step/disable,sessions/end,delete}`
 - **Trading (login required):** `GET /api/portfolio`, `GET /api/sync`, `POST /api/orders`, `/api/orders/cancel`, `/api/positions/exit`, `/api/positions/levels`, `/api/alerts`, `/api/journal`, `/api/desk`, `/api/import`
 - **Time Machine (login required):** `GET /api/replay/choices`, `POST /api/replay/{start,advance,rewind,show,next-day,look,finish,open,delete}`, and the trading commands under `/api/replay/`

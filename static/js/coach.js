@@ -29,9 +29,11 @@ export function attribute(j, dk) {
   const ts = expiryTs(j.exp, dk, j.u);
   if (!(j.s0 > 0 && j.iv0 > 0 && j.s1 > 0 && ts && j.t0 > 0)) return null;
   const iv1 = j.iv1 > 0 ? j.iv1 : j.iv0;      // settled at expiry: volatility no longer matters
+  // f0 and f1: where the options saw the underlying, which is what their volatility goes by. At expiry the index counts.
+  const seen = [j.f0 || j.s0, j.f1 || (j.settled ? j.s1 : j.s1 * (j.f0 || j.s0) / j.s0)];
   const v = (s, t, iv) => {
-    const [Sx, at, vol] = [s ? j.s1 : j.s0, t ? j.t1 : j.t0, (iv ? iv1 : j.iv0) / 100];
-    return at >= ts ? intr(Sx, j.K, j.c) : bs(Sx, j.K, j.c, (ts - at) / YEAR_MS, vol, RATE[dk]).price;
+    const at = t ? j.t1 : j.t0, vol = (iv ? iv1 : j.iv0) / 100;
+    return at >= ts ? intr(s ? j.s1 : j.s0, j.K, j.c) : bs(seen[s], j.K, j.c, (ts - at) / YEAR_MS, vol, RATE[dk]).price;
   };
   const f = {};
   for (const s of [0, 1]) for (const t of [0, 1]) for (const i of [0, 1]) f[`${s}${t}${i}`] = v(s, t, i);
@@ -39,7 +41,7 @@ export function attribute(j, dk) {
   const dir = avg(f['100'] - f['000'], f['110'] - f['010'], f['101'] - f['001'], f['111'] - f['011']);
   const time = avg(f['010'] - f['000'], f['110'] - f['100'], f['011'] - f['001'], f['111'] - f['101']);
   const vol = avg(f['001'] - f['000'], f['101'] - f['100'], f['011'] - f['010'], f['111'] - f['110']);
-  const delta = j.q * (j.s1 - j.s0) * bs(j.s0, j.K, j.c, (ts - j.t0) / YEAR_MS, j.iv0 / 100, RATE[dk]).delta;      // had the option kept the delta it was bought with
+  const delta = j.q * (seen[1] - seen[0]) * bs(seen[0], j.K, j.c, (ts - j.t0) / YEAR_MS, j.iv0 / 100, RATE[dk]).delta;      // had the option kept the delta it was bought with
   return { delta, gamma: dir - delta, dir, time, vol, other: gross - dir - time - vol, fee: -fee, gross, net: j.pl };
 }
 

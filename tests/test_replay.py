@@ -267,6 +267,7 @@ class Tape(unittest.TestCase):
         ch = day.chain(None, at(10, 30))
         row = next(r for r in ch["rows"] if r["k"] == 25000)
         self.assertEqual((ch["feed"], ch["spot"], ch["oi"], row["C"]["bid"], row["C"]["src"]["mark"], row["P"]["ask"]), ("recorded", 24980.0, {"pcr": 1.2}, 10.0, "mid", None))
+        self.assertEqual(next(r for r in ch["rows"] if r["k"] == 25600)["C"]["src"]["iv"], "price")      # as in the live chain, not what the exchange said
         late = day.chain(None, at(11, 30))                                 # the server was off after 10:59
         self.assertEqual((late["feed"], late["stale"]), ("stale", True))
         leg = {"u": "NIFTY", "K": 25000.0, "c": "C", "exp": "2026-12-29", "expTs": expiry.nse_ts(dt.date(2026, 12, 29))}

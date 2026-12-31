@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from . import bs, config, costs, db, desk, engine, expiry, history, market, portfolio, tape
+from . import bs, config, costs, db, desk, engine, expiry, history, market, portfolio, surface, tape
 from .instruments import Instrument, resolve
 from .net import CACHE, UpstreamError, safe_error
 from .providers import closes, crypto, yahoo
@@ -198,7 +198,8 @@ class Day:
             if not snap:
                 raise market.NoData(f"Nothing was recorded for the {chosen['label']} expiry by this time.")
             venue, lot = snap.src, snap.lot
-            body = market._assemble(inst, snap.spot, exps, chosen, snap.rows, None, self.step, n_side, extra=extra, now=t)
+            rows, seen = surface.solve(snap.rows, snap.spot, bs.years_to(chosen["ts"], t), market.RATE["INR"]) if inst.desk == "IN" else (snap.rows, None)
+            body = market._assemble(inst, snap.spot, exps, chosen, rows, None, self.step, n_side, fwd=seen, extra=extra, now=t)
             body["oi"] = snap.oi
             res.update(S=snap.spot, body=body, venue=venue, iv_anchor=None, live=True, stale=t - snap.t > OLD_QUOTE, data_time=snap.t,
                        source=f"{venue} option chain, recorded on the day", spot={"source": f"{venue} option chain, recorded on the day", "time": snap.t})
