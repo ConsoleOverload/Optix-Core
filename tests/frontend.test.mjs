@@ -502,3 +502,48 @@ test('page links keep their names when only the icons show', () => {
   const nav = html.slice(html.indexOf('id="mainnav"'), html.indexOf('</nav>'));
   assert.deepEqual([...nav.matchAll(/<span>(\w+)<\/span><\/a>/g)].map(m => m[1]), ['Terminal', 'Portfolio', 'Analytics', 'Journal']);
 });
+
+test('a live stream replaces polling, and polling comes back when it ends', async () => {
+  const m = await import('../static/js/market.js'), { on } = await import('../static/js/state.js');
+  const cell = mark => ({ mark, bid: mark - 1, src: { mark: 'mid' } }), opened = [];
+  const chain = { sym: 'NIFTY', expiry: '2026-12-29', expiries: [{ code: '2026-12-29' }], spot: 25000, v: 'a', stream: true, rows: [{ k: 1, C: cell(5), P: cell(6) }, { k: 2, C: cell(7), P: cell(8) }] };
+  const d = { from: 'a', v: 'b', set: { spot: 25001 }, rows: [[1, { mark: 9 }, {}]], server_time: 5 };
+  const next = m.withChange(chain, d);
+  assert.deepEqual([next.spot, next.v, next.rows[1].C, next.rows[0] === chain.rows[0], chain.rows[1].C.mark], [25001, 'b', { mark: 9, bid: 6, src: { mark: 'mid' } }, true, 7]);
+  assert.equal(m.withChange(next, d), null);
+
+  class Source {
+    constructor(url) { this.url = url; this.on = {}; this.closed = false; opened.push(this); }
+    addEventListener(k, f) { this.on[k] = f; }
+    close() { this.closed = true; }
+    say(k, x) { this.on[k]({ data: JSON.stringify(x) }); }
+  }
+  const was = [S.und, S.active, S.chains, S.pf, S.basket, globalThis.fetch, document.hidden];
+  let polls = 0, drawn = 0;
+  globalThis.EventSource = Source;
+  globalThis.fetch = async () => { polls++; return reply(200, { ...chain, stream: false, server_time: Date.now() }); };
+  on('chain', () => { drawn++; });
+  Object.assign(S, { und: 'NIFTY', active: { NIFTY: '2026-12-29' }, chains: { 'NIFTY|2026-12-29': chain }, pf: {}, basket: [], replay: null });
+  document.hidden = false;
+  assert.equal(m.streaming(), false);                      // opened, but nothing has come yet: go on polling
+  const es = opened[0];
+  assert.match(es.url, /^\/api\/stream\?sym=NIFTY&strikes=20&expiry=2026-12-29$/);
+  es.say('chain', chain);
+  es.say('change', d);
+  assert.deepEqual([m.streaming(), opened.length, drawn, S.spot.NIFTY, S.chains['NIFTY|2026-12-29'].rows[1].C.mark, m.refreshText()], [true, 1, 2, 25001, 9, 'live, as prices change']);
+  document.hidden = true;                                   // nobody is looking
+  assert.equal(m.streaming(), false);
+  assert.ok(es.closed);
+  document.hidden = false;
+  m.streaming();
+  opened[1].say('chain', chain);
+  assert.equal(m.streaming(), true);
+  opened[1].on.end();
+  assert.ok(opened[1].closed && polls === 1);               // asked at once
+  await sleep(5);
+  assert.deepEqual([m.streaming(), opened.length], [false, 2]);
+  S.chains['NIFTY|2026-12-29'] = chain;
+  assert.deepEqual([m.streaming(), opened.length], [false, 2]);      // not again right away
+  delete globalThis.EventSource;
+  [S.und, S.active, S.chains, S.pf, S.basket, globalThis.fetch, document.hidden] = was;
+});

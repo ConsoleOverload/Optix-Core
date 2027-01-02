@@ -7,6 +7,7 @@ Market data (public, no login needed)
   GET  /api/config                 starting capital per desk (shown on the sign-in page)
   GET  /api/instruments            indices, global assets and the Nifty 50, charge rates, features switched on
   GET  /api/chain?sym=&expiry=     spot, expiries and a full option chain with Greeks
+  GET  /api/stream?sym=&expiry=    the same chain, then each change as it happens (login required; live Upstox feed only)
   GET  /api/quote?sym=             spot (and perp mark where available)
   GET  /api/gamma?sym=&expiry=     dealer gamma by strike, walls, flip level, skew;  /api/term?sym= volatility by expiry
   GET  /api/health                 upstream provider status, and who gives the Indian prices
@@ -33,6 +34,10 @@ import datetime as dt
 import html
 import json
 import logging
+import signal
+import threading
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from typing import Optional
@@ -41,12 +46,12 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Respo
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from app import assets, auth, brokers, config, costs, db, desk, engine, expiry, history, ledger, market, portfolio, replay, shared, tape
 from app.instruments import ALL, resolve
 from app.net import BREAKERS, safe_error
-from app.providers import closes, nse, zerodha
+from app.providers import closes, nse, upstox_stream, zerodha
 from app.security import Guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -63,7 +68,8 @@ def _json(text: str) -> Response:
     return Response(text, media_type="application/json")
 
 
-async def _every(seconds: float, name: str, job):
+async def _every(seconds, name: str, job):
+    """seconds: a number, or a function that says how long to wait this time."""
     while True:
         try:
             n = await run_in_threadpool(job)
@@ -71,7 +77,12 @@ async def _every(seconds: float, name: str, job):
                 log.info("%s: %d event(s)", name, n)
         except Exception as e:  # keep the loop alive
             log.warning("%s loop error: %s", name, e)
-        await asyncio.sleep(seconds)
+        await asyncio.sleep(seconds() if callable(seconds) else seconds)
+
+
+def _between_orders() -> float:
+    """Stops and limit orders are checked every second while prices are streaming in."""
+    return min(1.0, config.ORDER_LOOP_SECONDS) if upstox_stream.running() else config.ORDER_LOOP_SECONDS
 
 
 def _warm_up() -> None:
@@ -88,13 +99,31 @@ def _warm_up() -> None:
             nse.contract_info("RELIANCE", True)      # the monthly expiries every stock shares
 
 
+_stopping = threading.Event()
+
+
+def _hear_stop() -> None:
+    """Notice that the server is told to stop. It waits for every open answer first, and a live stream would never end."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        before = signal.getsignal(sig) if sig else None
+        if callable(before):
+            def heard(s, frame, before=before):
+                _stopping.set()
+                before(s, frame)
+            signal.signal(sig, heard)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _hear_stop()
     db.init()
     assets.site()
     shared.POOL.submit(_warm_up)
     tasks = [asyncio.create_task(_every(config.SETTLE_LOOP_SECONDS, "settlement", portfolio.settle_all)),
-             asyncio.create_task(_every(config.ORDER_LOOP_SECONDS, "orders", engine.run_once)),
+             asyncio.create_task(_every(_between_orders, "orders", engine.run_once)),
              asyncio.create_task(_every(300, "equity", desk.record_all)),
              asyncio.create_task(_every(60, "tape", tape.record_once)),
              asyncio.create_task(_every(21_600, "tape clean-up", tape.purge)),
@@ -110,6 +139,7 @@ async def lifespan(_app: FastAPI):
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        await run_in_threadpool(upstox_stream.close)
         db.close()
 
 
@@ -222,6 +252,53 @@ async def chain(request: Request, sym: str = Query(..., max_length=32), expiry: 
         return JSONResponse({"error": str(e), "sym": inst.sym}, status_code=503)
 
 
+PUSH_EVERY = 0.5       # seconds between two looks for new prices
+BEAT = 5.0             # seconds after which a stream without news says that it is still there
+MOST_STREAMS = 12      # for each account: a browser opens one for each window that shows a chain
+_streams: Counter = Counter()
+
+
+@app.get("/api/stream")
+async def stream(sym: str = Query(..., max_length=32), expiry_: str = Query(..., alias="expiry", pattern=r"^\d{4}-\d\d-\d\d$"),
+                 strikes: int = Query(20, ge=5, le=60), ks: str = Query("", max_length=600), user: dict = Depends(require_user)):
+    """Server-sent events: `chain` (as /api/chain gives it), then `change` (shared.changes) whenever a price moves, `beat`
+    when none does, and `end` when the live feed no longer serves this chain. The browser then asks for chains again."""
+    inst, extra, uid = _inst(sym), _strikes(ks), user["id"]
+    if _streams[uid] >= MOST_STREAMS:
+        raise HTTPException(status_code=429, detail="too many live streams for this account")
+
+    def event(name: str, data: str) -> str:
+        return f'event: {name}\ndata: {data}"server_time":{expiry.now_ms()}}}\n\n'
+
+    async def events():
+        _streams[uid] += 1
+        try:
+            sent, n, spoke = None, None, 0.0
+            while not _stopping.is_set() and (now := upstox_stream.version(inst, expiry_)) is not None:
+                if now != n:
+                    try:
+                        a = await shared.LIVE.get(inst.sym, expiry_, strikes, extra, now)
+                    except market.NoData:
+                        break
+                    if b'"stream":true' not in a.text or f'"expiry":"{expiry_}"'.encode() not in a.text:
+                        break
+                    if sent is None or sent.v != a.v:
+                        news = await _in(shared.POOL, shared.changes, sent, a) if sent else None
+                        yield event("change", news) if news else event("chain", a.text.decode())
+                        spoke = time.monotonic()
+                    sent, n = a, now
+                elif time.monotonic() - spoke > BEAT:
+                    yield event("beat", "{")
+                    spoke = time.monotonic()
+                await asyncio.sleep(PUSH_EVERY)
+            yield event("end", "{")
+        finally:
+            _streams[uid] -= 1
+            if _streams[uid] <= 0:
+                del _streams[uid]
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
 @app.get("/api/gamma")
 async def gamma_exposure(request: Request, sym: str = Query(..., max_length=32), expiry: str = Query(..., min_length=10, max_length=13, pattern=r"^\d{4}-\d\d-\d\d(T12)?$")):
     """Dealer gamma by strike, flip level, walls and skew of one expiry (app/gamma.py)."""
@@ -263,7 +340,7 @@ async def quote(sym: str = Query(..., max_length=32)):
 @app.get("/api/health")
 def health():
     on = {b.lower() for b in brokers.names()}
-    hidden = {x for x in ("groww", "groww-history", "zerodha", "upstox") if x.split("-")[0] not in on}
+    hidden = {x for x in ("groww", "groww-history", "zerodha", "upstox", "upstox-stream") if x.split("-")[0] not in on}
     return {"ok": True, "providers": [b.status() for b in BREAKERS.values() if b.name not in hidden],
             "india": {"brokers": brokers.names(), "only": config.BROKER_ONLY, "sign_in": zerodha.can_sign_in() and not zerodha.enabled()}}
 

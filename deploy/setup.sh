@@ -29,7 +29,7 @@ User=paperdesk
 WorkingDirectory=$APP
 Environment=PAPERDESK_DB=$DATA/paperdesk.db TAPE_DB=$DATA/tape.db COOKIE_SECURE=1 PYTHONDONTWRITEBYTECODE=1 FEATURE_OPEN_HISTORY=$PRIVATE
 # one worker: stops, limit orders and settlement run inside it. Only Caddy on this machine is trusted to name the visitor's address
-ExecStart=$APP/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000 --log-level warning --timeout-keep-alive 75 --proxy-headers --forwarded-allow-ips 127.0.0.1
+ExecStart=$APP/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000 --log-level warning --timeout-keep-alive 75 --timeout-graceful-shutdown 3 --proxy-headers --forwarded-allow-ips 127.0.0.1
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes

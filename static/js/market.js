@@ -36,15 +36,19 @@ export function strikesHeld(u, exp, nSide) {
 class Moved extends Error {}
 let source = null;
 /** Take chains from somewhere else than the live market; null: from there again. */
-export const useSource = f => { source = f; };
+export const useSource = f => { source = f; stopStream(); };
 
-export async function fetchChain(u, exp, nSide = 20) {
-  if (source) return source(u, exp);
-  const era = S.era;
+function question(u, exp, nSide = 20) {
   const qs = new URLSearchParams({ sym: u, strikes: String(nSide) });
   if (exp) qs.set('expiry', exp);
   const held = strikesHeld(u, exp, nSide);
   if (held.length) qs.set('ks', held.join(','));
+  return qs;
+}
+
+export async function fetchChain(u, exp, nSide = 20) {
+  if (source) return source(u, exp);
+  const era = S.era, qs = question(u, exp, nSide);
   const cur = exp && S.chains[chainKey(u, exp)];
   if (cur && cur.v) qs.set('have', cur.v);
   const d = await api('GET', '/api/chain?' + qs);
@@ -100,6 +104,79 @@ export async function pollActive() {
     if (mine === seq) activeKey = null;
   }
 }
+
+// ------------------------------------------------------------------ live: the server sends each change as it happens
+const QUIET_MS = 12000;      // the server says something every 5 s, even when no price moves
+const REST_MS = 10000;       // after a stream has ended, how long before another is tried
+let live = null;             // { es, url, key, era, chain, at } while a stream is open
+let notBefore = 0;
+
+/** The chain `ch` with what has changed since, as a new object; null if the change belongs to another chain. */
+export function withChange(ch, d) {
+  if (!ch || ch.v !== d.from) return null;
+  const rows = ch.rows.slice();
+  for (const [i, C, P] of d.rows) rows[i] = { ...rows[i], C: { ...rows[i].C, ...C }, P: { ...rows[i].P, ...P } };
+  return { ...ch, ...d.set, rows, v: d.v, server_time: d.server_time };
+}
+
+export function stopStream() {
+  if (live) live.es.close();
+  live = null;
+}
+
+function streamFailed() {
+  stopStream();
+  notBefore = Date.now() + REST_MS;
+  if (!pollingPaused()) pollActive();      // at once, so that no price on screen grows old
+}
+
+function openStream(url, u, exp) {
+  const es = new EventSource(url), me = live = { es, url, key: chainKey(u, exp), era: S.era, chain: null, at: Date.now() };
+  const heard = f => e => {
+    if (live !== me) return;
+    if (me.era !== S.era || me.key !== chainKey(S.und, S.active[S.und])) { stopStream(); return; }
+    me.at = Date.now();
+    const d = JSON.parse(e.data);
+    S.lastOk[u] = serverNow();
+    f(d);
+  };
+  const show = d => {
+    if (!d) { streamFailed(); return; }
+    me.chain = d;
+    S.chainErr[u] = null;
+    store(d);
+    emit('chain', d);
+  };
+  es.addEventListener('chain', heard(show));
+  es.addEventListener('change', heard(d => show(withChange(me.chain, d))));
+  es.addEventListener('beat', heard(d => {
+    if (!me.chain) return;
+    me.chain.server_time = d.server_time;
+    emit('chain-same', me.chain);
+  }));
+  es.addEventListener('end', () => { if (live === me) streamFailed(); });
+  es.onerror = () => { if (live === me) streamFailed(); };
+}
+
+/** Whether the chain on screen is being streamed, so that nothing has to be asked for. Opens, replaces or closes the
+ *  stream as needed: called before every poll. */
+export function streaming() {
+  const u = S.und, exp = S.active[u], ch = getChain(u, exp);
+  if (pollingPaused() || !ch || !ch.stream || typeof EventSource === 'undefined') { stopStream(); return false; }
+  const url = '/api/stream?' + question(u, exp);
+  if (live && live.url === url) {
+    if (Date.now() - live.at < QUIET_MS) return !!live.chain;
+    stopStream();
+    notBefore = Date.now() + REST_MS;
+  }
+  if (Date.now() < notBefore) return false;
+  stopStream();
+  openStream(url, u, exp);
+  return false;      // until its first chain is here
+}
+
+/** "live, as prices change" or "every 4 s", for the texts that say how fresh the prices are. */
+export const refreshText = () => (live && live.chain && live.key === chainKey(S.und, S.active[S.und]) ? 'live, as prices change' : `every ${pace() / 1000} s`);
 
 let auxBusy = false;
 /** Keep prices fresh for everything held or being built that is not on screen. */

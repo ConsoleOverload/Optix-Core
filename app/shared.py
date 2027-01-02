@@ -7,11 +7,13 @@ can hold up chains but never sign-ins, orders or anything else.
 """
 import asyncio
 import hashlib
+import json
 import struct
 import time
 import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import Callable, Optional
 
 from . import db, gamma, market
@@ -48,8 +50,8 @@ class Answer:
 
 
 class Shared:
-    def __init__(self, build: Callable[..., Answer], keep: float = KEEP):
-        self._build, self._keep = build, keep
+    def __init__(self, build: Callable[..., Answer], keep: float = KEEP, most: int = MOST):
+        self._build, self._keep, self._most = build, keep, most
         self._ready: "OrderedDict[tuple, Answer]" = OrderedDict()
         self._jobs: dict = {}
 
@@ -74,19 +76,38 @@ class Shared:
             return
         self._ready[key] = job.result()
         self._ready.move_to_end(key)
-        while len(self._ready) > MOST or time.monotonic() - next(iter(self._ready.values())).at > 90:
+        while len(self._ready) > self._most or time.monotonic() - next(iter(self._ready.values())).at > 90:
             self._ready.popitem(last=False)
 
     def clear(self) -> None:
         self._ready.clear()
 
 
-def _chain(sym: str, expiry: Optional[str], strikes: int, extra: tuple) -> Answer:
+def _chain(sym: str, expiry: Optional[str], strikes: int, extra: tuple, _version: int = 0) -> Answer:
     data = market.get_chain(resolve(sym), expiry, strikes, extra=extra)
     data.pop("server_time")
     return Answer(data)
 
 
+@lru_cache(maxsize=32)
+def _data(a: Answer) -> dict:
+    return json.loads(a.text + b'"server_time":0}')
+
+
+@lru_cache(maxsize=32)
+def changes(old: Answer, new: Answer) -> Optional[str]:
+    """What turns the chain `old` into `new`, as the beginning of a JSON object to be completed like Answer.body: {from, v,
+    set: {field: value}, rows: [[index, what changed in the call, in the put]]}. None if their strikes differ."""
+    a, b = _data(old), _data(new)
+    if a.keys() != b.keys() or [r["k"] for r in a["rows"]] != [r["k"] for r in b["rows"]]:
+        return None
+    news = lambda x, y: {k: v for k, v in y.items() if k not in x or x[k] != v}
+    rows = [[i, news(r["C"], s["C"]), news(r["P"], s["P"])] for i, (r, s) in enumerate(zip(a["rows"], b["rows"])) if r != s]
+    top = {k: v for k, v in b.items() if k not in ("rows", "v", "server_time") and a[k] != v}
+    return db.dumps({"from": old.v, "v": new.v, "set": top, "rows": rows})[:-1] + ","
+
+
 CHAINS = Shared(_chain)
+LIVE = Shared(_chain, 5, 40)      # the same with the number of its prices (upstox_stream.version), for /api/stream
 GAMMA = Shared(lambda sym, code: Answer(gamma.exposure(resolve(sym), code)), 8)
 TERM = Shared(lambda sym: Answer(gamma.term(resolve(sym))), 60)

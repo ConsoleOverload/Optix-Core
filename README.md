@@ -105,7 +105,7 @@ New orders include brokerage, STT, exchange and SEBI charges, stamp duty and GST
 The layout adapts to phones and tablets, and can be added to the home screen. A phone can't open `localhost` on your computer. To use it over your own Wi-Fi, start the server like this and open `http://<your computer's IP address>:8000` on the phone:
 
 ```powershell
-py -m uvicorn server:app --host 0.0.0.0 --port 8000
+py -m uvicorn server:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 3
 ```
 
 Anyone on the same network can then reach the sign-in page, and the connection is not encrypted, so do this only on a network you trust. Windows may ask you to allow Python through the firewall.
@@ -118,7 +118,7 @@ Anyone on the same network can then reach the sign-in page, and the connection i
   - **Model:** Black-Scholes prices on a live spot
   - **Stale:** the feed is not refreshing, so the last good data is shown
   - **Practice:** a past session in the Time Machine
-- **Polled, not streamed.** With a broker connected, prices are fetched about every 1.5 s, less often if many chains are in view. From the public feeds the page asks every 4 s, with a server cache of about 8 s (longer while NSE is closed).
+- **Streamed only with Upstox.** While its live feed works, changes to the chain on screen arrive within about a second, and stops and limit orders are checked every second instead of every 4. Positions in other contracts still refresh every 9 s. If the feed falls silent, whole chains are asked for again. It is used only if Upstox is the broker that answers first (`BROKERS`). With another broker, prices are fetched about every 1.5 s, less often if many chains are in view. From the public feeds the page asks every 4 s, with a server cache of about 8 s (longer while NSE is closed).
 - **No invented quotes.** Bid, ask and last are shown only when an exchange quoted them.
 - **Open interest is never estimated.** Chains priced by the model (SENSEX without a broker, and gold) have none, and the OI view says so.
 - **Model values are marked.** In a live chain, any mark, IV or Greek that comes from the model instead of the exchange is shown in italics. The footer says how marks, IV and Greeks were produced.
@@ -132,7 +132,7 @@ Needs Python 3.9 or newer.
 
 ```powershell
 py -m pip install -r requirements.txt
-py -m uvicorn server:app --port 8000
+py -m uvicorn server:app --port 8000 --timeout-graceful-shutdown 3
 ```
 
 Then open http://localhost:8000. On Windows you can double-click `run.bat` instead, which installs the dependencies if they are missing and opens the browser once the server is ready.
@@ -168,7 +168,7 @@ What the brokers offer, read on their own pages on 31 December 2026:
 
 Angel One and Fyers also give live prices for free, but need a new sign-in every day; Dhan charges ₹499 a month. They are not built in.
 
-No API has *no* delay. With a broker the page is about 2 to 3 seconds behind the exchange.
+No API has *no* delay. With Groww or Zerodha the page is about 2 to 3 seconds behind the exchange. Upstox also sends each price the moment it changes, and the page passes that on twice a second ("refreshed live, as prices change" under the chain).
 
 **Set up one of them.** Copy `.env.example` to `.env`, fill in the lines below, and restart Paper Desk. The data badge then says for example "NSE via Upstox".
 
@@ -255,7 +255,8 @@ All variables are optional; see `.env.example`. Copy it to `.env` to use it.
 | `COOKIE_SECURE` | 0 | Set to 1 when serving over HTTPS |
 | `CHAIN_TTL` / `SPOT_TTL` | 8 / 5 | Server cache, in seconds |
 | `SETTLE_LOOP_SECONDS` | 30 | How often the background expiry settlement runs |
-| `ORDER_LOOP_SECONDS` | 4 | How often stops, targets, limit orders and alerts are checked |
+| `ORDER_LOOP_SECONDS` | 4 | How often stops, targets, limit orders and alerts are checked; every second while prices stream in |
+| `FEATURE_STREAM` | 1 | With Upstox, prices arrive the moment they change; 0 asks for whole chains instead |
 | `FEATURE_REPLAY` / `FEATURE_FINDER` / `FEATURE_PROOF` | 1 | Set to 0 to switch off the Time Machine, the Strategy Finder or the track record |
 | `FEATURE_TAPE` | 1 | Record option chains in market hours for the Time Machine |
 | `TAPE_SYMBOLS` | `NIFTY,BANKNIFTY,SENSEX` | Recorded every minute even when nobody is looking (SENSEX only with a broker), and saved from the day's trades in the evening |
@@ -328,7 +329,7 @@ app/costs.py            brokerage, taxes and exchange fees
 app/assets.py           static files, compressed once in memory, that browsers can cache for good
 app/bs.py               Black-Scholes, Greeks, smile, implied vol
 app/expiry.py           NSE/BSE/global expiry calendars and exact cutoff timestamps
-app/providers/          yahoo.py, nse.py (cookie session), closes.py (daily files of NSE and BSE), crypto.py (Bybit / Deribit / Delta / Binance), upstox.py, groww.py, zerodha.py (brokers)
+app/providers/          yahoo.py, nse.py (cookie session), closes.py (daily files of NSE and BSE), crypto.py (Bybit / Deribit / Delta / Binance), upstox.py, groww.py, zerodha.py (brokers), upstox_stream.py (live feed)
 app/net.py              pooled HTTP connections, TTL cache with stale fallback, circuit breakers
 app/db.py               SQLite: a desk's present state, with trades, equity and ledger in tables of their own
 app/auth.py             passwords, two-step sign-in, recovery codes, sessions, demo accounts, throttling
@@ -355,6 +356,7 @@ tests/                  offline tests, test_*.py and frontend.test.mjs; run on G
 
 API endpoints:
 - **Market data (public, no login):** `GET /api/config`, `GET /api/instruments`, `GET /api/chain?sym=RELIANCE&expiry=2026-12-29`, `GET /api/quote?sym=SOL`, `GET /api/gamma?sym=NIFTY&expiry=2026-12-29`, `GET /api/term?sym=NIFTY`, `GET /api/health` (also says who gives the Indian prices)
+- **Live chain (login):** `GET /api/stream?sym=NIFTY&expiry=2026-12-29`, server-sent events `chain`, `change`, `beat` and `end`; only while Upstox's live feed serves that chain
   - A chain response carries `feed` (`live`/`model`/`stale`), `data_time`, `session` and `methods`.
   - Each cell carries a `src` that says whether its mark, IV and Greeks came from the exchange or from the model; an IV worked out from the option's own price says `price`.
   - `seen` is the level at which the options see the underlying, or null if that is the spot price.

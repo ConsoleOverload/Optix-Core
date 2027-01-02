@@ -3,6 +3,7 @@ login at all.
 
   live     every strike of one expiry in one request, with bid, ask, volume, open interest and Greeks. Needs
            UPSTOX_TOKEN, the free "Analytics Token": it is valid for a year and cannot place orders
+           While the market is open, upstox_stream.py adds each price the moment it changes
   history  candles of indices, shares and options that are still listed. Upstox leaves these open to everybody (its
            developers say so in community.upstox.com/t/14072). Options that have expired need the token, and the free
            "Plus" plan switched on in the Upstox account
@@ -20,7 +21,7 @@ from urllib.parse import quote
 from .. import config, expiry, net
 from ..instruments import Instrument
 from ..net import CACHE, Pace, UpstreamError, breaker
-from . import Bar
+from . import Bar, upstox_stream
 
 NAME = "Upstox"
 API = "https://api.upstox.com/"
@@ -50,6 +51,7 @@ _past = breaker("upstox-history", threshold=3, cooldown=120)
 # Published: 50 requests a second, 500 a minute and 2,000 in half an hour, for each kind of request
 _live_pace = Pace((20, 1), (400, 60), (1800, 1800))
 _past_pace = Pace((8, 1), (240, 60), (1500, 1800))
+WHOLE = 30.0              # seconds after which a chain is fetched again although the live feed keeps it up to date
 _no_plus_until = 0.0      # the account has no Plus plan: do not ask for expired options before this
 
 
@@ -126,23 +128,29 @@ def _leg(side: Optional[dict], lot: float) -> Optional[dict]:
 
 
 def parse_chain(data: list, lot: float) -> Dict:
-    rows, spot = {}, None
+    rows, spot, keys = {}, None, {}
     for x in data or []:
         k = _f(x.get("strike_price"))
         row = {cp: leg for cp, name in (("C", "call_options"), ("P", "put_options")) if (leg := _leg(x.get(name), lot))}
         if k and row:
             rows[k] = row
+            keys.update({(k, cp): key for cp, name in (("C", "call_options"), ("P", "put_options")) if cp in row and (key := x[name].get("instrument_key"))})
             spot = spot or _f(x.get("underlying_spot_price"))
     if not rows or not spot:
         raise UpstreamError("Upstox: empty option chain")
-    return {"spot": spot, "rows": rows}
+    return {"spot": spot, "rows": rows, "keys": keys}
 
 
 def chain(inst: Instrument, day: dt.date, ttl: float, lot: float) -> Dict:
     def fetch():
         return parse_chain(_get("v2/option/chain", {"instrument_key": key(inst), "expiry_date": day.isoformat()}, token=True), lot)
-    hit = CACHE.fetch(("upstox", inst.sym, day.isoformat()), ttl, fetch, stale_ttl=60)
-    return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
+    def whole(seconds, keep=60):
+        hit = CACHE.fetch(("upstox", inst.sym, day.isoformat()), seconds, fetch, stale_ttl=keep)
+        return {**hit.value, "fetched": hit.at_ms, "stale": hit.stale}
+    live = upstox_stream.version(inst, day.isoformat()) is not None
+    c = whole(max(ttl, WHOLE), 900) if live else whole(ttl)      # with the live feed only for new strikes, and as a check on it
+    upstox_stream.watch(inst, day, key(inst), c["keys"])
+    return (upstox_stream.chain(inst, day, c, lot) or whole(ttl)) if live else c
 
 
 def expiries(inst: Instrument) -> List[dt.date]:
@@ -155,11 +163,14 @@ def expiries(inst: Instrument) -> List[dt.date]:
 
 
 def prices(insts: List[Instrument]) -> Dict[str, dict]:
-    """{symbol: {'price', 'prev'}} of indices and shares, in one request."""
-    names = {key(i): i.sym for i in insts}
+    """{symbol: {'price', 'prev'}} of indices and shares: from the live feed, the others in one request."""
+    live = {i.sym: p for i in insts if (p := upstox_stream.price(key(i)))}
+    names = {key(i): i.sym for i in insts if i.sym not in live}
+    if not names:
+        return live
     data = _get("v3/market-quote/ltp", {"instrument_key": ",".join(names)}, token=True) or {}
-    return {names[x["instrument_token"]]: {"price": px, "prev": _f(x.get("cp"))} for x in data.values()
-            if x.get("instrument_token") in names and (px := _f(x.get("last_price")))}
+    return {**live, **{names[x["instrument_token"]]: {"price": px, "prev": _f(x.get("cp"))} for x in data.values()
+                       if x.get("instrument_token") in names and (px := _f(x.get("last_price")))}}
 
 
 # ------------------------------------------------------------------ history

@@ -2,7 +2,7 @@
 import { S, on, getPref, setPref, curDesk, emit } from './state.js';
 import { api, serverNow } from './api.js';
 import { deskMetrics, todayResult } from './pricing.js';
-import { pollActive, pollAux, warm, pollingPaused, feedStatus, loadHealth, pace, POLL_AUX_MS } from './market.js';
+import { pollActive, pollAux, warm, pollingPaused, feedStatus, loadHealth, pace, POLL_AUX_MS, streaming, stopStream, refreshText } from './market.js';
 import { adopt, sync, showUnseenNotices } from './persist.js';
 import { setDesk } from './trade.js';
 import { initWatchlist, renderWatchlist } from './watchlist.js';
@@ -124,7 +124,7 @@ function renderFeedPop() {
       <dt>Implied vol</dt><dd>${esc(ch.methods ? ch.methods.iv : '')}</dd>
       <dt>Greeks</dt><dd>${esc(ch.methods ? ch.methods.greeks : '')}</dd>
       <dt>Session</dt><dd>${esc(ch.session ? ch.session.label : '')}${ch.session && ch.session.next_ts ? ` · ${ch.session.state === 'open' ? 'closes' : 'opens'} ${esc(expiryLong(ch.session.next_ts, dk))}` : ''}</dd>
-      <dt>Refresh</dt><dd>${S.replay ? 'Follows the clock of the session' : `Every ${pace() / 1000} s`}.</dd>
+      <dt>Refresh</dt><dd>${S.replay ? 'Follows the clock of the session' : refreshText().replace(/^./, c => c.toUpperCase())}.</dd>
     </dl>${st.err ? `<p class="pop-note neg">Last refresh failed: ${esc(st.err.msg)}</p>` : ''}` : ''}
     <div class="provider-list" aria-label="Data providers">${prov}</div>
     <p class="pop-note">${esc(sourceNote())} Providers that fail are paused briefly and retried.</p>`);
@@ -434,13 +434,14 @@ async function boot() {
   pollActive();
   pollAux();
   document.addEventListener('keydown', shortcuts);
-  const next = () => setTimeout(() => { if (!pollingPaused()) pollActive(); next(); }, pace());
+  const next = () => setTimeout(() => { if (!streaming() && !pollingPaused()) pollActive(); next(); }, pace());
   next();
   setInterval(() => { if (!pollingPaused()) pollAux(); }, POLL_AUX_MS);
   let beat = 0;
   setInterval(() => { if (!document.hidden || ++beat % 4 === 0) sync(); }, 4000);   // every 16 s in the background, for notifications
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) { sync(); pollActive(); pollAux(); }
+    if (document.hidden) stopStream();
+    else { sync(); pollActive(); pollAux(); }
   });
   setInterval(() => {
     if (document.hidden) return;

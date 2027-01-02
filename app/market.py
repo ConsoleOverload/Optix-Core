@@ -512,7 +512,7 @@ def _chain_broker(inst, requested, n_side, extra=()) -> Tuple[Optional[dict], Li
         body = _assemble(inst, S, exps, chosen, c["rows"], None, inst.step or bs.nice_step(S), n_side, fwd=c["seen"], extra=extra)
         spot = {"price": S, "source": f"{b.NAME} (with the option chain)", "stale": c["stale"], "time": c["as_of"], "fetched": c["fetched"]}
         res = {"S": S, "spot": spot, "body": body, "notes": [notice] if notice else [], "venue": venue, "iv_anchor": None,
-               "source": f"{b.NAME} option chain", "live": True, "stale": c["stale"], "data_time": c["as_of"], "exps": exps, "chosen": chosen, "rolled": rolled,
+               "source": f"{b.NAME} option chain", "live": True, "stale": c["stale"], "data_time": c["as_of"], "exps": exps, "chosen": chosen, "rolled": rolled, "stream": bool(c.get("streamed")),
                "every": max(1500, int(brokers.ttl(b, inst, dt.date.fromisoformat(chosen["code"])) * 1000)) if expiry.session("IN", inst.kind)["state"] == "open" else None}
         if not c["stale"]:
             _remember(inst.sym, S, spot["source"])
@@ -738,7 +738,7 @@ def present(inst: Instrument, res: dict, now: int, perp: Optional[dict], prev: O
         "methods": _methods(counts, res["venue"], res["iv_anchor"]),
         "source": res["source"], "venue": res["venue"], "live": res["live"], "stale": res["stale"],
         "feed": _feed(res["live"], res["stale"]), "data_time": res["data_time"],
-        "session": session, "every": res.get("every"),
+        "session": session, "every": res.get("every"), "stream": res.get("stream", False),
         "notes": [n for n in res["notes"] if n],
         "server_time": now,
     }

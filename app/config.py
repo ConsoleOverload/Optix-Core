@@ -104,6 +104,8 @@ BROKERS = [b.strip().lower() for b in os.getenv("BROKERS", "groww,zerodha,upstox
 # 1 = prices of Indian instruments come from the broker or not at all: never from NSE's website, Yahoo or an estimate
 BROKER_ONLY = env_bool("BROKER_ONLY", False)
 BROKER_TTL = env_num("BROKER_TTL", 1.5, 1, 600)      # seconds a broker's chain is kept while the market is open
+# Upstox also sends each price the moment it changes (app/providers/upstox_stream.py). 0 = only ask for whole chains
+STREAM = env_bool("FEATURE_STREAM", True)
 
 # Upstox lets everybody read its price history, without a login. The Time Machine uses it, and so do estimates of
 # SENSEX options. Upstox allows private use only: set this to 0 on a server that other people use.

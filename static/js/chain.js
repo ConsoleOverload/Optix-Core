@@ -4,7 +4,7 @@
 import { S, getPref, setPref, curDesk } from './state.js';
 import { serverNow } from './api.js';
 import { getChain, expiryInfo } from './pricing.js';
-import { feedStatus, warm, pace } from './market.js';
+import { feedStatus, warm, pace, refreshText } from './market.js';
 import { $, esc, icon, px, pct, strike, compact, sig, expiryLong, countdown, shortDate, weekday, cutoff, timeIn, DESKS, cpLabel, motion, num, setHtml } from './util.js';
 
 let nSide = +getPref('nside', 10);
@@ -370,7 +370,7 @@ function renderFoot(ch, cols) {
   if (m.some(x => x.held)) parts.push(`<span>${pill('own long', '+1')} ${pill('own short', '−1')} lots you hold or are short</span>`);
   if (m.some(x => x.order)) parts.push(`<span>${pill('wait', '+1…')} waiting order</span>`);
   if (cols.mixed.mark || cols.mixed.iv || cols.mixed.greeks) parts.push('<span><span class="model-val">Italic</span> = Black-Scholes estimate</span>');
-  parts.push(`<span><b>Data as of</b> ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}${S.replay ? '' : ` · refreshed every ${pace() / 1000} s`}</span>`);
+  parts.push(`<span><b>Data as of</b> ${esc(timeIn(ch.data_time || ch.server_time, dk, true))}${S.replay ? '' : ` · refreshed ${refreshText()}`}</span>`);
   setHtml($('#chainFoot'), parts.join(''));
 }
 
